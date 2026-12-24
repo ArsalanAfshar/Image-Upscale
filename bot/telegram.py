@@ -211,11 +211,15 @@ async def handle_command(text: str, user_id: int, reply_text: Optional[str] = No
         return HELP_TEXT
 
     # حالت در انتظار دریافت چند توکن (پس از /addtokens بدون آرگومان)
+    # دستورات (شروع‌شده با /) همیشه اولویت دارند و حالت انتظار را پاک می‌کنند.
     if user_id in pending_addtokens:
-        if text.lower() in ("/cancel", "cancel", "لغو"):
+        if text.startswith("/"):
             pending_addtokens.pop(user_id, None)
-            return "افزودن توکن لغو شد."
-        return await _do_addtokens(text, user_id, clear_pending=True)
+        else:
+            if text.lower() in ("/cancel", "cancel", "لغو"):
+                pending_addtokens.pop(user_id, None)
+                return "افزودن توکن لغو شد."
+            return await _do_addtokens(text, user_id, clear_pending=True)
 
     parts = text.split()
     cmd = parts[0].lstrip("/").lower()
@@ -407,6 +411,13 @@ def start_bot_aiogram():
             reply_text = m.reply_to_message.text
         out = await handle_command(m.text, m.from_user.id, reply_text)
         await m.answer(out)
+
+    @dp.message(lambda m: bool(m.text) and not m.text.startswith("/"))
+    async def cmd_plain_text(m: Message):
+        # متن معمولی فقط وقتی معنی دارد که ربات منتظر توکن‌ها باشد
+        if m.from_user.id in pending_addtokens:
+            out = await handle_command(m.text, m.from_user.id)
+            await m.answer(out)
 
     @dp.message(lambda m: (m.document and m.document.mime_type and m.document.mime_type.startswith("image"))
                 or m.photo)
