@@ -75,3 +75,45 @@ def test_add_many():
     assert added == 2
     assert skipped == 1  # فقط توکن تکراری شمارش می‌شود؛ رشته خالی نادیده گرفته می‌شود
     _clear_local()
+
+
+def test_admin_persists_across_instances():
+    _clear_local()
+    store = ts.TokenStore()
+    store.add_admin(12345)
+    store2 = ts.TokenStore()
+    assert store2.is_admin_id(12345) is True
+    assert store2.is_admin_id(999) is False
+    _clear_local()
+
+
+def test_wrong_key_does_not_silently_wipe():
+    import pytest
+    _clear_local()
+    store = ts.TokenStore()
+    store.add("hf_keep_me_0001")
+    # کلید دیگری با همان فایل: نباید خاموش توکن‌ها را خالی کند
+    original = cfg.TOKEN_ENCRYPTION_KEY
+    try:
+        cfg.TOKEN_ENCRYPTION_KEY = "another-key-entirely-different-xyz"
+        with pytest.raises(ts.StoreError):
+            ts.TokenStore()
+    finally:
+        cfg.TOKEN_ENCRYPTION_KEY = original
+    # فایل اصلی دست‌نخورده مانده است
+    assert ts.TokenStore().count() == 1
+    _clear_local()
+
+
+def test_legacy_list_format_is_read():
+    import json
+    _clear_local()
+    store = ts.TokenStore()
+    fk = store._fk
+    legacy = [{"hash": ts._token_hash("hf_legacy_0001"),
+               "enc": fk.encrypt(b"hf_legacy_0001").decode()}]
+    path = os.path.join(tempfile.gettempdir(), ts.TokenStore.STORE_FILENAME)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(legacy, fh)
+    assert ts.TokenStore().plain_tokens() == ["hf_legacy_0001"]
+    _clear_local()

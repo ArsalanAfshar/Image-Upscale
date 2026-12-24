@@ -2,13 +2,19 @@
 token_store.py — مدیریت نامحدود توکن‌های HuggingFace با ذخیره‌سازی پایدار و رمزنگاری‌شده
 
 نکته امنیتی کلیدی: دیسک یک HF Space موقت است و پس از هر restart/sleep پاک می‌شود.
-بنابراین توکن‌ها را در دیسک Space نگه نمی‌داریم؛ بلکه آن‌ها را رمزنگاری‌شده در یک
-**Dataset خصوصی HF** (یا به‌عنوان جایگزین، فایل رمزنگاری‌شده در مخزن گیت‌هاب) ذخیره
-می‌کنیم و هنگام اجرا در حافظه باز می‌کنیم.
+بنابراین توکن‌ها و فهرست ادمین‌ها را در حافظه‌ی Space نگه نمی‌داریم؛ بلکه آن‌ها را
+رمزنگاری‌شده در یک **Dataset خصوصی HF** (یا جایگزین: فایل رمزنگاری‌شده در مخزن گیت‌هاب)
+ذخیره می‌کنیم و هنگام اجرا بارگذاری می‌کنیم.
 
-رمزنگاری: از Fernet (AES-128-GCM + HMAC) با کلیدی که از متغیر محیطی
-TOKEN_ENCRYPTION_KEY (یک رشته تصادفی مستر) استخراج می‌شود استفاده می‌کنیم.
-هرگز متنِ توکن در لاگ، پیام یا رابط کاربری نشان داده نمی‌شود (فقط ایندکس + ۴ رقم آخر).
+قوانین ایمنی این ماژول:
+  • اگر بارگذاری از Dataset با خطای شبکه/دسترسی شکست بخورد، ذخیره‌ای انجام نمی‌شود
+    (تا فایل سالم با یک مخزن خالی بازنویسی نشود).
+  • اگر کلید رمزنگاری با داده‌ها نخواند، خطای صریح داده می‌شود (نه سکوت).
+  • متن توکن هرگز در لاگ، پیام یا رابط کاربری نشان داده نمی‌شود (فقط ایندکس + ۴ رقم آخر).
+
+فرمت فایل ذخیره‌شده (نسخه ۲):
+    {"v": 2, "admins": [telegram_user_id, ...], "tokens": [{"hash": "...", "enc": "..."}, ...]}
+فرمت قدیمی (لیست ساده‌ی توکن‌ها) هم خوانده می‌شود.
 """
 
 import base64
@@ -23,11 +29,12 @@ from cryptography.fernet import Fernet, InvalidToken
 import bot.config as cfg
 
 
+class StoreError(RuntimeError):
+    """خطای مربوط به ذخیره‌سازی توکن‌ها (با پیام قابل نمایش به کاربر)."""
+
+
 def _derive_fernet_key(master: str) -> bytes:
-    """
-    استخراج یک کلید ۳۲ بایتی (base64 url-safe) از رشته مستر.
-    هر رشته‌ای را می‌پذیرد، پس کاربر لازم نیست فرمت دقیق Fernet را رعایت کند.
-    """
+    """استخراج کلید Fernet (۳۲ بایت، base64 url-safe) از رشته‌ی مستر."""
     digest = hashlib.sha256(master.encode("utf-8")).digest()
     return base64.urlsafe_b64encode(digest)
 
@@ -45,25 +52,27 @@ def _mask(token: str) -> str:
 
 class TokenStore:
     """
-    مخزن توکن‌های رمزنگاری‌شده با پشتیبان پایدار (HF Dataset / GitHub / فایل محلی).
+    مخزن توکن‌ها و ادمین‌ها با پشتیبان پایدار (HF Dataset / GitHub / فایل محلی).
 
-    در حافظه:
-        self._plain : لیست توکن‌های رمزگشایی‌شده (فقط در RAM، هرگز در دیسک Space)
-        self._meta  : نگاشت توکن -> {id, hash}
+    در حافظه (فقط RAM):
+        self._plain  : لیست توکن‌های رمزگشایی‌شده
+        self._hashes : هش هر توکن (هم‌ترتیب با _plain)
+        self._admins : مجموعه‌ی شناسه‌های تلگرام ادمین‌ها
     """
 
     STORE_FILENAME = "tokens.enc.json"
 
     def __init__(self):
         if not cfg.TOKEN_ENCRYPTION_KEY:
-            raise RuntimeError(
-                "TOKEN_ENCRYPTION_KEY تنظیم نشده است. یک رشته تصادفی امن بسازید "
-                "و در Secrets Space قرار دهید."
+            raise StoreError(
+                "TOKEN_ENCRYPTION_KEY تنظیم نشده است. یک رشته‌ی تصادفی امن بسازید "
+                "و در Secrets قرار دهید."
             )
         self._fk = Fernet(_derive_fernet_key(cfg.TOKEN_ENCRYPTION_KEY))
-        self._backend = self._choose_backend()
+        self._load_raw, self._save_raw = self._choose_backend()
         self._plain: List[str] = []
-        self._meta: dict = {}  # token -> {"id": int, "hash": str}
+        self._hashes: List[str] = []
+        self._admins: set = set()
         self._load()
 
     # ———————————————————— بک‌اند ذخیره‌سازی ————————————————————
@@ -72,23 +81,34 @@ class TokenStore:
             return self._hf_backend(cfg.STORE_HF_TOKEN, cfg.STORE_DATASET)
         if cfg.GITHUB_TOKEN and cfg.GITHUB_REPO:
             return self._github_backend(cfg.GITHUB_TOKEN, cfg.GITHUB_REPO, cfg.GITHUB_PATH)
-        # بازگشت برای محیط توسعه/تست: فایل محلی (اپیمرال روی Space)
+        # فقط برای توسعه/تست: فایل محلی (روی Space موقت است و برای تولید مناسب نیست)
         local_path = os.path.join(tempfile.gettempdir(), self.STORE_FILENAME)
         return self._local_backend(local_path)
 
     def _hf_backend(self, token: str, repo_id: str):
-        from huggingface_hub import HfApi
-        api = HfApi(token=token)
+        from huggingface_hub import hf_hub_download, upload_file
+        from huggingface_hub.utils import EntryNotFoundError
 
         def load_raw() -> Optional[str]:
             try:
-                p = api.hf_hub_download(
-                    repo_id=repo_id, filename=self.STORE_FILENAME, token=token
+                p = hf_hub_download(
+                    repo_id=repo_id,
+                    filename=self.STORE_FILENAME,
+                    repo_type="dataset",
+                    token=token,
+                    force_download=True,  # همیشه نسخه‌ی تازه، نه کش قدیمی
                 )
-                with open(p, "r", encoding="utf-8") as fh:
-                    return fh.read()
-            except Exception:
+            except EntryNotFoundError:
+                # فایل هنوز ساخته نشده: مخزن تازه است
                 return None
+            except Exception as e:
+                # هر خطای دیگر (دسترسی، شبکه، نام Dataset اشتباه) باید دیده شود
+                raise StoreError(
+                    f"خواندن Dataset «{repo_id}» ممکن نشد: {type(e).__name__}. "
+                    "نام Dataset و دسترسی STORE_HF_TOKEN را بررسی کنید."
+                ) from e
+            with open(p, "r", encoding="utf-8") as fh:
+                return fh.read()
 
         def save_raw(data: str):
             with tempfile.NamedTemporaryFile(
@@ -96,13 +116,25 @@ class TokenStore:
             ) as tmp:
                 tmp.write(data)
                 tmp_path = tmp.name
-            api.upload_file(
-                repo_id=repo_id,
-                path_in_repo=self.STORE_FILENAME,
-                path_or_fileobj=tmp_path,
-                token=token,
-            )
-            os.remove(tmp_path)
+            try:
+                upload_file(
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    path_in_repo=self.STORE_FILENAME,
+                    path_or_fileobj=tmp_path,
+                    token=token,
+                    commit_message="update encrypted store",
+                )
+            except Exception as e:
+                raise StoreError(
+                    f"ذخیره در Dataset «{repo_id}» ناموفق بود: {type(e).__name__}. "
+                    "دسترسی Write توکن STORE_HF_TOKEN را بررسی کنید."
+                ) from e
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
         return load_raw, save_raw
 
@@ -116,27 +148,25 @@ class TokenStore:
         url = f"https://api.github.com/repos/{repo}/contents/{path}"
 
         def load_raw() -> Optional[str]:
-            try:
-                r = requests.get(url, headers=headers, timeout=20)
-                if r.status_code == 200:
-                    return base64.b64decode(r.json()["content"]).decode("utf-8")
-            except Exception:
-                pass
-            return None
+            r = requests.get(url, headers=headers, timeout=20)
+            if r.status_code == 404:
+                return None
+            if r.status_code != 200:
+                raise StoreError(f"خواندن GitHub ناموفق بود (HTTP {r.status_code}).")
+            return base64.b64decode(r.json()["content"]).decode("utf-8")
 
         def save_raw(data: str):
             content = base64.b64encode(data.encode("utf-8")).decode("ascii")
             sha = None
-            try:
-                r = requests.get(url, headers=headers, timeout=20)
-                if r.status_code == 200:
-                    sha = r.json().get("sha")
-            except Exception:
-                pass
-            body = {"message": "update encrypted tokens", "content": content}
+            r = requests.get(url, headers=headers, timeout=20)
+            if r.status_code == 200:
+                sha = r.json().get("sha")
+            body = {"message": "update encrypted store", "content": content}
             if sha:
                 body["sha"] = sha
-            requests.put(url, headers=headers, json=body, timeout=20)
+            resp = requests.put(url, headers=headers, json=body, timeout=20)
+            if resp.status_code not in (200, 201):
+                raise StoreError(f"ذخیره در GitHub ناموفق بود (HTTP {resp.status_code}).")
 
         return load_raw, save_raw
 
@@ -155,54 +185,81 @@ class TokenStore:
 
     # ———————————————————— بارگذاری و ذخیره ————————————————————
     def _load(self):
-        raw = self._backend[0]()
-        self._plain = []
-        self._meta = {}
-        if not raw:
+        raw = self._load_raw()
+        self._plain, self._hashes, self._admins = [], [], set()
+        if not raw or not raw.strip():
             return
         try:
-            items = json.loads(raw)
-        except Exception:
-            return
+            doc = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise StoreError("فایل ذخیره‌ی توکن خراب است (JSON نامعتبر).") from e
+
+        if isinstance(doc, list):  # فرمت قدیمی
+            items, admins = doc, []
+        else:
+            items = doc.get("tokens", [])
+            admins = doc.get("admins", [])
+
+        failed = 0
         for item in items:
             try:
                 plain = self._fk.decrypt(item["enc"].encode("utf-8")).decode("utf-8")
-            except (InvalidToken, KeyError, Exception):
-                # توکنی که با کلید فعلی باز نمی‌شود نادیده گرفته می‌شود
+            except (InvalidToken, KeyError, TypeError, ValueError):
+                failed += 1
                 continue
             self._plain.append(plain)
-            self._meta[plain] = {"id": len(self._plain) - 1, "hash": item.get("hash", _token_hash(plain))}
+            self._hashes.append(item.get("hash") or _token_hash(plain))
+
+        if items and failed == len(items):
+            raise StoreError(
+                "هیچ توکنی با TOKEN_ENCRYPTION_KEY فعلی باز نشد. "
+                "اگر کلید را عوض کرده‌اید، کلید قبلی را برگردانید."
+            )
+        if failed:
+            raise StoreError(
+                f"{failed} توکن با کلید فعلی باز نشد. ذخیره تا رفع مشکل متوقف شد "
+                "تا داده‌ها بازنویسی نشوند."
+            )
+        self._admins = {int(x) for x in admins}
 
     def _save(self):
-        items = [
-            {"hash": self._meta[t]["hash"], "enc": self._fk.encrypt(t.encode("utf-8")).decode("utf-8")}
-            for t in self._plain
-        ]
-        self._backend[1](json.dumps(items, ensure_ascii=False))
+        doc = {
+            "v": 2,
+            "admins": sorted(self._admins),
+            "tokens": [
+                {"hash": h, "enc": self._fk.encrypt(t.encode("utf-8")).decode("utf-8")}
+                for t, h in zip(self._plain, self._hashes)
+            ],
+        }
+        self._save_raw(json.dumps(doc, ensure_ascii=False))
 
-    # ———————————————————— عملیات رابط ————————————————————
+    # ———————————————————— ادمین‌ها ————————————————————
+    def is_admin_id(self, user_id: int) -> bool:
+        return int(user_id) in self._admins
+
+    def add_admin(self, user_id: int):
+        self._admins.add(int(user_id))
+        self._save()
+
+    # ———————————————————— عملیات توکن ————————————————————
     def reload(self):
-        """بازخوانی از بک‌اند پایدار (مثلاً پس از تغییر در جایی دیگر)."""
         self._load()
 
     def add(self, token: str) -> bool:
-        """
-        افزودن توکن جدید. در صورت تکراری بودن (بر اساس هش) False برمی‌گرداند.
-        هرگز متن توکن را برنمی‌گرداند.
-        """
-        token = token.strip()
+        """افزودن توکن. در صورت تکراری بودن (بر اساس هش) False برمی‌گرداند."""
+        token = (token or "").strip()
         if not token:
             return False
         h = _token_hash(token)
-        if any(m["hash"] == h for m in self._meta.values()):
+        if h in self._hashes:
             return False
         self._plain.append(token)
-        self._meta[token] = {"id": len(self._plain) - 1, "hash": h}
+        self._hashes.append(h)
         self._save()
         return True
 
     def add_many(self, tokens: List[str]) -> tuple:
-        """افزودن چند توکن هم‌زمان. خروجی: (تعداد افزوده‌شده، تعداد تکراری/نامعتبر)."""
+        """افزودن چند توکن. خروجی: (تعداد افزوده‌شده، تعداد تکراری)."""
         added = 0
         skipped = 0
         for t in tokens:
@@ -216,15 +273,11 @@ class TokenStore:
         return added, skipped
 
     def remove_by_index(self, index: int) -> bool:
-        """حذف توکن بر اساس شماره ایندکس (همان شماره‌ای که در /tokens نشان داده می‌شود)."""
+        """حذف توکن بر اساس ایندکس (همان شماره‌ی نمایش‌داده‌شده در /tokens)."""
         if index < 0 or index >= len(self._plain):
             return False
-        token = self._plain[index]
         del self._plain[index]
-        self._meta.pop(token, None)
-        # ایندکس‌ها را بازسازی می‌کنیم
-        self._meta = {t: {"id": i, "hash": self._meta.get(t, {}).get("hash", _token_hash(t))}
-                      for i, t in enumerate(self._plain)}
+        del self._hashes[index]
         self._save()
         return True
 
@@ -232,7 +285,7 @@ class TokenStore:
         return len(self._plain)
 
     def plain_tokens(self) -> List[str]:
-        """لیست توکن‌های رمزگشایی‌شده در حافظه (فقط برای استفاده داخلی)."""
+        """توکن‌های رمزگشایی‌شده (فقط برای استفاده‌ی داخلی)."""
         return list(self._plain)
 
     def indexed_view(self) -> List[dict]:

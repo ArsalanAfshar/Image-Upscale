@@ -34,7 +34,6 @@ DEFAULT_SETTINGS = {"creativity": 4, "variant": "flash", "target": 8192}
 VALID_TARGETS = (8192, 4096, 2048)
 
 user_settings: dict = {}          # user_id -> dict
-admin_ids: set = set()            # شناسه‌های ادمین تأیید‌شده
 pending_addtokens: dict = {}       # user_id -> True (در انتظار دریافت چند توکن)
 
 PROCESS_START = time.time()       # زمان شروع فرآیند (برای ثانیه‌شمار /counter و /status)
@@ -59,7 +58,11 @@ def is_admin(user_id: int) -> bool:
     # اگر ADMIN_SECRET تنظیم نشده باشد، برای راحتی تک‌کاربره همه ادمین هستند.
     if not cfg.ADMIN_SECRET:
         return True
-    return user_id in admin_ids
+    # فهرست ادمین‌ها در Dataset رمزنگاری‌شده ذخیره می‌شود تا بعد از restart حفظ شود
+    try:
+        return _ensure_store().is_admin_id(user_id)
+    except Exception:
+        return False
 
 
 # ——————————————————— توابع کمکی ———————————————————
@@ -225,8 +228,11 @@ async def handle_command(text: str, user_id: int, reply_text: Optional[str] = No
         if not cfg.ADMIN_SECRET:
             return "ADMIN_SECRET تنظیم نشده؛ در حالت تک‌کاربره همه ادمین هستند."
         if args.strip() == cfg.ADMIN_SECRET:
-            admin_ids.add(user_id)
-            return "✅ شما به عنوان ادمین تأیید شدید."
+            try:
+                _ensure_store().add_admin(user_id)
+            except Exception as e:
+                return f"❌ ذخیره‌ی ادمین ناموفق بود: {str(e)[:160]}"
+            return "✅ شما به عنوان ادمین تأیید شدید و این تأیید ذخیره شد (بعد از restart هم باقی می‌ماند)."
         return "❌ رمز عبور ادمین اشتباه است."
 
     if cmd == "counter":
