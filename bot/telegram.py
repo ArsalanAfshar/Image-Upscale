@@ -332,18 +332,21 @@ async def _do_addtoken(token: str, user_id: int) -> str:
 async def _do_addtokens(content: str, user_id: int, clear_pending: bool = False) -> str:
     if clear_pending:
         pending_addtokens.pop(user_id, None)
-    tokens = [t.strip() for t in content.replace(",", "\n").splitlines() if t.strip()]
+    lines = [t.strip() for t in content.replace(",", "\n").splitlines() if t.strip()]
+    # فقط خطوطی که شبیه توکن HF هستند پذیرفته می‌شوند (hf_ + حداقل ۲۰ کاراکتر)
+    tokens = [t for t in lines if t.startswith("hf_") and len(t) >= 20 and " " not in t]
+    rejected = len(lines) - len(tokens)
     if not tokens:
-        return "هیچ توکنی یافت نشد."
+        return (
+            "هیچ توکن معتبری یافت نشد. هر توکن باید با hf_ شروع شود و در یک خط جدا باشد.\n"
+            f"خطوط رد‌شده: {rejected}"
+        )
     added, skipped = STORE.add_many(tokens)
-    # اعتبارسنجی نمونه‌وار فقط اولین توکن جدید (برای سرعت)
-    sample_msg = ""
-    if added:
-        ok, m = await _validate_token(tokens[0])
-        sample_msg = f"\nنمونه اعتبارسنجی: {m}" if ok else ""
     return (
-        f"✅ {added} توکن افزوده شد، {skipped} تکراری/نامعتبر نادیده گرفته شد."
-        f"{sample_msg}\nتعداد کل توکن‌ها: {STORE.count()}"
+        f"✅ {added} توکن افزوده شد، {skipped} تکراری نادیده گرفته شد، "
+        f"{rejected} خط به‌خاطر فرمت نامعتبر رد شد."
+        f"\nتوجه: توکن‌ها در این مرحله اعتبارسنجی نمی‌شوند؛ با /tokens بررسی کنید."
+        f"\nتعداد کل توکن‌ها: {STORE.count()}"
     )
 
 
