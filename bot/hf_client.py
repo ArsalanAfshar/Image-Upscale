@@ -145,6 +145,41 @@ def _parse_sse_line(buffer: str):
         return event, {"raw": raw}
 
 
+def _extract_output(data):
+    """
+    استخراج image_url و info از داده‌ی رویداد complete.
+    Gradio معمولاً داده را به‌صورت لیست می‌فرستد؛ هر دو شکل (لیست و دیکشنری) پشتیبانی می‌شود.
+    خروجی: (image_url:str|None, info:any)
+    """
+    def _url_of(v):
+        if isinstance(v, str):
+            return v
+        if isinstance(v, dict):
+            return v.get("url") or v.get("path") or v.get("image_url")
+        return None
+
+    image_url, info = None, None
+    if isinstance(data, dict):
+        out = data.get("output", data)
+        if isinstance(out, list):
+            return _extract_output(out)
+        if isinstance(out, dict):
+            image_url = _url_of(out.get("image_url")) or _url_of(out.get("image"))
+            info = out.get("info")
+    elif isinstance(data, list):
+        for item in data:
+            if image_url is None:
+                cand = _url_of(item) if not isinstance(item, dict) or "url" in item or "path" in item else None
+                if isinstance(item, dict) and ("image_url" in item):
+                    image_url = _url_of(item.get("image_url"))
+                    info = item.get("info", info)
+                elif cand:
+                    image_url = cand
+            elif info is None and not isinstance(item, str):
+                info = item
+    return image_url, info
+
+
 def read_result(event_id: str, token: str) -> Tuple[str, Optional[dict]]:
     """
     خواندن نتیجه از طریق SSE. خروجی: (image_url, info).
@@ -170,21 +205,16 @@ def read_result(event_id: str, token: str) -> Tuple[str, Optional[dict]]:
                     if data is None:
                         buffer = ""
                         continue
-                    if event in ("complete",) or data.get("msg") == "process_completed":
-                        output = data.get("output", data)
-                        image_url = None
-                        info = None
-                        if isinstance(output, dict):
-                            image_url = output.get("image_url") or output.get("image")
-                            info = output.get("info")
-                        if image_url:
-                            return image_url, info
-                        raise HFClientError(f"complete بدون image_url: {data}")
-                    if event == "error" or data.get("msg") == "process_generating_error":
-                        err = data.get("error") or data.get("message") or str(data)
+                    if event == "error":
+                        err = str(data)[:300]
                         if _is_quota_error(err):
                             raise QuotaExceededError(err)
                         raise HFClientError(f"error event: {err}")
+                    if event == "complete" or (isinstance(data, dict) and data.get("msg") == "process_completed"):
+                        image_url, info = _extract_output(data)
+                        if image_url:
+                            return image_url, info
+                        raise HFClientError(f"complete بدون image_url: {str(data)[:300]}")
                     # رویدادهای heartbeat (generating) نادیده گرفته می‌شوند
                 buffer = ""
                 continue
