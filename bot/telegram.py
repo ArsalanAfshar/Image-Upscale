@@ -434,9 +434,16 @@ def start_bot_aiogram():
             pass
 
     async def _run():
-        await dp.start_polling(bot)
+        # این تابع داخل نخ پس‌زمینه اجرا می‌شود؛ مدیریت سیگنال فقط در نخ اصلی مجاز است
+        me = await bot.get_me()
+        print(f"[bot] ربات تلگرام متصل شد: @{me.username}", flush=True)
+        await dp.start_polling(bot, handle_signals=False)
 
-    asyncio.run(_run())
+    try:
+        asyncio.run(_run())
+    except Exception as e:
+        print(f"[bot] خطا در اتصال یا polling: {type(e).__name__}: {e}", flush=True)
+        raise
 
 
 # ——————————————————— راه‌اندازی MTProto (Telethon، اختیاری) ———————————————————
@@ -491,6 +498,7 @@ def start_bot_telethon():
 def run():
     """انتخاب و اجرای حالت تلگرام مناسب (در یک نخ پس‌زمینه فراخوانی شود)."""
     mode = (cfg.TELEGRAM_MODE or "bot").lower()
+    print(f"[bot] حالت تلگرام: {mode}, BOT_TOKEN تنظیم شده: {bool(cfg.BOT_TOKEN)}", flush=True)
     if mode == "user" and cfg.TG_API_ID and cfg.TG_API_HASH and cfg.TG_SESSION:
         # TELEGRAM_MODE=user نیاز به نشست از پیش ساخته‌شده دارد؛ session رشته‌ای را می‌پذیرد
         import os as _os
