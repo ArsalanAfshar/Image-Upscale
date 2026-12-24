@@ -152,7 +152,8 @@ async def process_image(
     with Image.open(file_path) as im:
         w, h = im.size
 
-    factors, cost, final = planner.estimate_total(w, h, target)
+    # تعیین خودکار: اندازه‌ی ورودی → بهترین برنامه (با کوچک‌کردن احتمالی ورودی)
+    resize_to, factors, cost, final = planner.plan_pipeline(w, h, target)
 
     if not factors:
         await progress(
@@ -161,15 +162,28 @@ async def process_image(
         )
         return convert_to_jpg(file_path)
 
+    head = f"تصویر ورودی: {w}×{h}\n"
+    if resize_to:
+        # برای رسیدن به هدف، ورودی قبل از آپ‌اسکیل کوچک می‌شود (سقف فاکتور)
+        with Image.open(file_path) as im:
+            im = im.convert("RGB")
+            small = im.resize(resize_to, Image.LANCZOS)
+            small_path = os.path.splitext(file_path)[0] + ".resized.png"
+            small.save(small_path, "PNG")
+        file_path = small_path
+        head += f"برای رسیدن به هدف، ابتدا به {resize_to[0]}×{resize_to[1]} کوچک می‌شود.\n"
+        w, h = resize_to
+
     plan_lines = []
     steps = planner.build_steps(w, h, factors)
-    for i, s in enumerate(steps, 1):
+    for i, s_ in enumerate(steps, 1):
         plan_lines.append(
-            f"  گام {i}: ×{s.scale}  ({s.in_size[0]}×{s.in_size[1]} → "
-            f"{s.out_size[0]}×{s.out_size[1]})  ≈ {s.duration}s"
+            f"  گام {i}: ×{s_.scale}  ({s_.in_size[0]}×{s_.in_size[1]} → "
+            f"{s_.out_size[0]}×{s_.out_size[1]})  ≈ {s_.duration}s"
         )
     await progress(
-        f"برنامه آپ‌اسکیل به {final[0]}×{final[1]} (هدف {target}px):\n"
+        head
+        + f"برنامه آپ‌اسکیل به {final[0]}×{final[1]} (هدف {target}px):\n"
         + "\n".join(plan_lines)
         + f"\nمجموع رزرو سهمیه: {cost} ثانیه GPU. شروع…"
     )

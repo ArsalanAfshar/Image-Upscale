@@ -175,3 +175,66 @@ def estimate_total(width: int, height: int, target_long: int = 8192) -> Tuple[Li
     for f in factors:
         w, h = w * f, h * f
     return factors, cost, (w, h)
+
+
+def _reaches(width: int, height: int, factors: List[int], target_long: int) -> bool:
+    w, h = int(width), int(height)
+    for f in factors:
+        if long_side((w, h)) > SCALE_INPUT_LIMIT.get(f, 0):
+            return False
+        w, h = w * f, h * f
+    return long_side((w, h)) >= target_long
+
+
+def plan_pipeline(width: int, height: int, target_long: int = 8192):
+    """
+    برنامه‌ی کامل پردازش، شامل کوچک‌کردن احتمالی ورودی.
+
+    خروجی: (resize_to, factors, cost, final)
+      • resize_to: None یا (w, h) — اگر ورودی قبل از آپ‌اسکیل باید کوچک شود.
+      • factors:  زنجیره‌ی فاکتورها (مثلاً [2, 4]).
+      • cost:     مجموع ثانیه‌های رزرو سهمیه.
+      • final:    ابعاد نهایی خروجی.
+
+    اگر مسیر مستقیم به هدف برسد، resize_to=None است. در غیر این صورت، بهترین
+    کوچک‌کردن (کم‌هزینه‌ترین، و در صورت تساوی بزرگ‌ترین ابعاد) انتخاب می‌شود.
+    """
+    w, h = int(width), int(height)
+    if long_side((w, h)) >= target_long:
+        return None, [], 0, (w, h)
+
+    factors = plan_chain(w, h, target_long)
+    if _reaches(w, h, factors, target_long):
+        cost = estimate_cost(w, h, factors)
+        return None, factors, cost, _final_size(w, h, factors)
+
+    # مسیر مستقیم نمی‌رسد: کوچک‌کردن ورودی به سقف هر فاکتور و بررسی دوباره
+    candidates = []
+    for f in UPSCALE_FACTORS:
+        limit = SCALE_INPUT_LIMIT.get(f, 0)
+        L = long_side((w, h))
+        if L <= limit:
+            continue
+        ratio = limit / L
+        nw, nh = max(1, round(w * ratio)), max(1, round(h * ratio))
+        fac = plan_chain(nw, nh, target_long)
+        if _reaches(nw, nh, fac, target_long):
+            cost = estimate_cost(nw, nh, fac)
+            candidates.append((cost, -long_side((nw, nh)), (nw, nh), fac))
+
+    if not candidates:
+        # هیچ مسیری پیدا نشد؛ همان مسیر حریصانه را برمی‌گردانیم
+        cost = estimate_cost(w, h, factors)
+        return None, factors, cost, _final_size(w, h, factors)
+
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    cost, _, (nw, nh), fac = candidates[0]
+    resize_to = (nw, nh) if (nw, nh) != (w, h) else None
+    return resize_to, fac, cost, _final_size(nw, nh, fac)
+
+
+def _final_size(width: int, height: int, factors: List[int]) -> Tuple[int, int]:
+    w, h = int(width), int(height)
+    for f in factors:
+        w, h = w * f, h * f
+    return w, h

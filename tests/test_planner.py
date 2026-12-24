@@ -54,3 +54,25 @@ def test_step_duration_formula():
     assert p.step_duration(2048, 2048, 4) == 106
     assert p.step_duration(1024, 1024, 4) == 34
     assert p.step_duration(4096, 4096, 2) == 106
+
+
+def test_plan_pipeline_1k_unchanged():
+    resize, factors, cost, final = p.plan_pipeline(1024, 1024, 8192)
+    assert resize is None and factors == [2, 4] and cost == 136 and final == (8192, 8192)
+
+
+def test_plan_pipeline_2560_resizes_then_reaches_8k():
+    # مسیر مستقیم (×۲ → ۵۱۲۰) به ۸k نمی‌رسد؛ باید ابتدا کوچک شود
+    resize, factors, cost, final = p.plan_pipeline(2560, 2560, 8192)
+    assert resize is not None
+    assert final[0] == 8192
+    assert factors and factors[-1] in (2, 4)
+
+
+def test_plan_pipeline_non_square_reaches_long_side_8k():
+    resize, factors, cost, final = p.plan_pipeline(3000, 2000, 8192)
+    assert max(final) == 8192 or max(final) >= 8192
+
+
+def test_plan_pipeline_already_big_enough():
+    assert p.plan_pipeline(9000, 9000, 8192)[1] == []
