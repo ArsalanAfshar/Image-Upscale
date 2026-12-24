@@ -345,13 +345,15 @@ async def _do_tokens() -> str:
     view = STORE.indexed_view()
     if not view:
         return "هیچ توکنی ثبت نشده است. با /addtoken یا /addtokens شروع کنید."
+    report = await ROUTER.quota_report()
     lines = [f"🔑 تعداد توکن‌ها: {len(view)}\n"]
-    ranked = await ROUTER.rank_tokens() if len(view) else []
-    rem_by_idx = {i: rem for (i, rem, _t) in ranked}
     for item in view:
-        rem = rem_by_idx.get(item["id"])
-        rem_s = f"سهمیه: {rem}s" if rem is not None else "سهمیه: (خطا/نامشخص)"
-        lines.append(f"  #{item['id']}  {item['mask']}  —  {rem_s}")
+        rem, err = report.get(item["id"], (-1, "گزارش نشد"))
+        if rem >= 0:
+            status = f"سهمیه: {rem}s"
+        else:
+            status = f"خطا در خواندن سهمیه ({err})"
+        lines.append(f"  #{item['id']}  {item['mask']}  —  {status}")
     return "\n".join(lines)
 
 

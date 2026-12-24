@@ -88,3 +88,22 @@ class TokenRouter:
             if i not in exclude:
                 return t, i
         return None, -1
+
+    async def quota_report(self, quota_fn: Callable = hf.quota) -> dict:
+        """
+        گزارش سهمیه‌ی همه‌ی توکن‌ها برای نمایش در /tokens.
+        خروجی: {index: (remaining, error_text)}؛ اگر خطا باشد remaining=-1 و error_text پر است.
+        """
+        tokens = self.store.plain_tokens()
+        sem = asyncio.Semaphore(self.concurrency)
+
+        async def _one(i: int, t: str):
+            async with sem:
+                try:
+                    info = await asyncio.to_thread(quota_fn, t, 15)
+                    return i, (hf.remaining_seconds(info), "")
+                except Exception as e:
+                    return i, (-1, f"{type(e).__name__}: {str(e)[:90]}")
+
+        results = await asyncio.gather(*[_one(i, t) for i, t in enumerate(tokens)])
+        return dict(results)
