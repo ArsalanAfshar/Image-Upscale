@@ -1,0 +1,506 @@
+"""
+telegram.py — لایه تلگرام ربات آپ‌اسکیل تصویر
+
+ویژگی‌ها:
+  • حالت پیش‌فرض (مطابق ToS): Bot API رسمی با aiogram و long-polling در یک نخ پس‌زمینه.
+  • حالت اختیاری MTProto (Userbot) با Telethon — فقط در صورت تنظیم TG_API_ID/API_HASH/SESSION
+    و TELEGRAM_MODE=user فعال می‌شود (تا ۲GB آپلود). توجه: اتوماسیون اکانت کاربری طبق ToS
+    تلگرام ممنوع است و ریسک محدودیت دارد — در README توضیح داده شده.
+  • مدیریت نامحدود توکن HF از داخل خود ربات (مسیریاب هوشمند سهمیه).
+  • خروجی همیشه به صورت PNG→JPG (quality=90) و ارسال با sendDocument (بدون فشرده‌سازی تلگرام).
+
+هسته‌ی منطق (handle_command / process_image) از کتابخانه‌های تلگرام مستقل است تا هم با
+aiogram و هم با Telethon قابل استفاده باشد و هم قابل تست باشد.
+"""
+
+import asyncio
+import os
+import time
+from typing import Awaitable, Callable, Optional
+
+import bot.config as cfg
+import bot.planner as planner
+import bot.hf_client as hf
+from bot.hf_client import HFClientError, QuotaExceededError
+from bot.router import TokenRouter
+from bot.token_store import TokenStore
+
+# ——————————————————— وضعیت سراسری در حافظه ———————————————————
+STORE: Optional[TokenStore] = None
+ROUTER: Optional[TokenRouter] = None
+
+# تنظیمات پیش‌فرض هر کاربر (در حافظه؛ روی Space موقت است)
+DEFAULT_SETTINGS = {"creativity": 4, "variant": "flash", "target": 8192}
+VALID_TARGETS = (8192, 4096, 2048)
+
+user_settings: dict = {}          # user_id -> dict
+admin_ids: set = set()            # شناسه‌های ادمین تأیید‌شده
+pending_addtokens: dict = {}       # user_id -> True (در انتظار دریافت چند توکن)
+
+PROCESS_START = time.time()       # زمان شروع فرآیند (برای ثانیه‌شمار /counter و /status)
+
+# محدودیت همزمانی کارها (endpoints enhance دارای concurrency_limit=1 است)
+MAX_CONCURRENT_JOBS = cfg.env_int("MAX_CONCURRENT_JOBS", 1)
+JOB_SEM = asyncio.Semaphore(max(1, MAX_CONCURRENT_JOBS))
+
+ProgressCB = Callable[[str], Awaitable[None]]
+
+
+# ——————————————————— راه‌اندازی مخزن توکن ———————————————————
+def _ensure_store() -> TokenStore:
+    global STORE, ROUTER
+    if STORE is None:
+        STORE = TokenStore()
+        ROUTER = TokenRouter(STORE)
+    return STORE
+
+
+def is_admin(user_id: int) -> bool:
+    # اگر ADMIN_SECRET تنظیم نشده باشد، برای راحتی تک‌کاربره همه ادمین هستند.
+    if not cfg.ADMIN_SECRET:
+        return True
+    return user_id in admin_ids
+
+
+# ——————————————————— توابع کمکی ———————————————————
+def _settings(user_id: int) -> dict:
+    if user_id not in user_settings:
+        user_settings[user_id] = dict(DEFAULT_SETTINGS)
+    return user_settings[user_id]
+
+
+def convert_to_jpg(png_path: str) -> str:
+    """تبدیل PNG (خروجی مدل) به JPG با کیفیت بالا و بدون زیرنمونه‌برداری رنگ."""
+    from PIL import Image
+    base = os.path.splitext(png_path)[0]
+    out_path = base + ".jpg"
+    with Image.open(png_path) as im:
+        if im.mode in ("RGBA", "P", "LA"):
+            im = im.convert("RGB")
+        im.save(out_path, "JPEG", quality=90, optimize=True, subsampling=0)
+    return out_path
+
+
+async def _validate_token(token: str) -> tuple:
+    """اعتبارسنجی توکن با whoami و خواندن سهمیه. خروجی: (ok, message)."""
+    try:
+        info = await asyncio.to_thread(hf.whoami, token)
+        name = info.get("name") or info.get("id") or "?"
+    except HFClientError as e:
+        return False, f"توکن نامعتبر یا خطای شبکه: {str(e)[:120]}"
+    try:
+        q = await asyncio.to_thread(hf.quota, token, 15)
+        rem = hf.remaining_seconds(q)
+        return True, f"معتبر (حساب: {name}) — سهمیه باقی‌مانده: {rem}s"
+    except QuotaExceededError:
+        return True, f"معتبر (حساب: {name}) — اما سهمیه فعلاً پر است"
+    except HFClientError:
+        # توکن معتبر است ولی خواندن سهمیه ممکن است به دسترسی نیاز داشته باشد
+        return True, f"معتبر (حساب: {name}) — سهمیه خوانده نشد (احتمالاً مجوز کافی نیست)"
+
+
+# ——————————————————— هسته پردازش تصویر ———————————————————
+async def _enhance_step(current_path: str, factor: int, settings: dict, excluded: set) -> str:
+    """یک گام آپ‌اسکیل با چرخش خودکار بین توکن‌ها در صورت خطای سهمیه."""
+    store = _ensure_store()
+    max_attempts = max(1, store.count())
+    attempts = 0
+    last_err = "ناشناخته"
+    while attempts < max_attempts:
+        attempts += 1
+        token, idx = await ROUTER.best_token(exclude=excluded)
+        if token is None:
+            raise HFClientError("هیچ توکن معتبری در دسترس نیست.")
+        try:
+            src = await asyncio.to_thread(hf.upload_image, current_path, token)
+            ev = await asyncio.to_thread(
+                hf.enhance_call, src, factor, settings["creativity"], settings["variant"], token
+            )
+            url, _info = await asyncio.to_thread(hf.read_result, ev, token)
+            out_p = current_path.rsplit(".", 1)[0] + f".step{attempts}.png"
+            await asyncio.to_thread(hf.download_image, url, token, out_p)
+            return out_p
+        except QuotaExceededError as e:
+            excluded.add(idx)
+            last_err = str(e)
+            continue
+        except HFClientError as e:
+            # خطای دیگر (مثلاً شبکه) — یک بار دیگر با توکن بعدی تلاش می‌کنیم
+            excluded.add(idx)
+            last_err = str(e)
+            continue
+    raise HFClientError(f"تمام تلاش‌ها با خطا مواجه شدند (آخرین خطا: {last_err[:120]})")
+
+
+async def process_image(
+    user_id: int, file_path: str, progress: Optional[ProgressCB] = None
+) -> str:
+    """
+    آپ‌اسکیل کامل یک تصویر و برگرداندن مسیر فایل JPG نهایی.
+    progress: تابع نگاشت متن برای به‌روزرسانی وضعیت.
+    """
+    if progress is None:
+        progress = lambda _t: asyncio.sleep(0)
+
+    settings = _settings(user_id)
+    target = settings["target"]
+
+    from PIL import Image
+    with Image.open(file_path) as im:
+        w, h = im.size
+
+    factors, cost, final = planner.estimate_total(w, h, target)
+
+    if not factors:
+        await progress(
+            f"تصویر ورودی ({w}×{h}) از هدف ({target}px) بزرگتر/مساوی است؛ "
+            f"بدون آپ‌اسکیل به JPG تبدیل می‌شود."
+        )
+        return convert_to_jpg(file_path)
+
+    plan_lines = []
+    steps = planner.build_steps(w, h, factors)
+    for i, s in enumerate(steps, 1):
+        plan_lines.append(
+            f"  گام {i}: ×{s.scale}  ({s.in_size[0]}×{s.in_size[1]} → "
+            f"{s.out_size[0]}×{s.out_size[1]})  ≈ {s.duration}s"
+        )
+    await progress(
+        f"برنامه آپ‌اسکیل به {final[0]}×{final[1]} (هدف {target}px):\n"
+        + "\n".join(plan_lines)
+        + f"\nمجموع رزرو سهمیه: {cost} ثانیه GPU. شروع…"
+    )
+
+    current = file_path
+    excluded: set = set()
+    for i, f in enumerate(factors, 1):
+        await progress(f"گام {i}/{len(factors)}: آپلود + اجرا با فاکتور ×{f} …")
+        current = await _enhance_step(current, f, settings, excluded)
+
+    await progress("تبدیل خروجی نهایی به JPG (quality=90) …")
+    return convert_to_jpg(current)
+
+
+# ——————————————————— هسته دستورات ———————————————————
+HELP_TEXT = """\
+🤖 ربات آپ‌اسکیل تصویر ۱k→۸k (Kandinsky ImageSR 2.0)
+
+دستورات:
+/start یا /help — نمایش این راهنما
+/addtoken <توکن> — افزودن یک توکن HF (فقط ادمین)
+/addtokens — افزودن چند توکن هم‌زمان (هر خط یک توکن؛ فقط ادمین)
+/tokens — لیست توکن‌ها + سهمیه باقی‌مانده
+/deltoken <شماره> — حذف یک توکن
+/status — وضعیت تنظیمات و سرویس
+/creativity <0-8> — میزان خلاقیت مدل (پیش‌فرض ۴)
+/variant <نام> — حالت: flash/original/flash-taef1/original-taef1
+/target <8192|4096|2048> — هدف ضلع بلند (پیش‌فرض ۸۱۹۲)
+/counter — وضعیت ثانیه‌شمار و بیدار بودن سرویس
+
+برای آپ‌اسکیل، عکس را به صورت Document (فایل) بفرستید.
+"""
+
+
+async def handle_command(text: str, user_id: int, reply_text: Optional[str] = None) -> str:
+    """پردازش یک دستور و برگرداندن متن پاسخ. reply_text: متن پیامی که به آن پاسخ داده شده."""
+    text = (text or "").strip()
+    if not text:
+        return HELP_TEXT
+
+    # حالت در انتظار دریافت چند توکن (پس از /addtokens بدون آرگومان)
+    if user_id in pending_addtokens:
+        if text.lower() in ("/cancel", "cancel", "لغو"):
+            pending_addtokens.pop(user_id, None)
+            return "افزودن توکن لغو شد."
+        return await _do_addtokens(text, user_id, clear_pending=True)
+
+    parts = text.split()
+    cmd = parts[0].lstrip("/").lower()
+    args = text[len(parts[0]):].strip() if len(parts) > 1 else ""
+
+    if cmd in ("start", "help"):
+        return HELP_TEXT
+
+    if cmd == "admin":
+        if not cfg.ADMIN_SECRET:
+            return "ADMIN_SECRET تنظیم نشده؛ در حالت تک‌کاربره همه ادمین هستند."
+        if args.strip() == cfg.ADMIN_SECRET:
+            admin_ids.add(user_id)
+            return "✅ شما به عنوان ادمین تأیید شدید."
+        return "❌ رمز عبور ادمین اشتباه است."
+
+    if cmd == "counter":
+        base = cfg.HF_SPACE_URL or "(آدرس Space در HF_SPACE_URL تنظیم نشده)"
+        up = int(time.time() - PROCESS_START)
+        return (
+            f"⏱ ثانیه‌شمار سرویس: {up} ثانیه از آخرین راه‌اندازی.\n"
+            f"🔗 صفحه زنده: {base}/counter\n"
+            f"(برای ۲۴/۷ ماندن، یک Heartbeat خارجی هر ۱۰–۱۵ دقیقه به /counter درخواست بزند.)"
+        )
+
+    if cmd == "status":
+        s = _settings(user_id)
+        try:
+            store = _ensure_store()
+            n = store.count()
+            ranked = await ROUTER.rank_tokens() if n else []
+            best = ranked[0][1] if ranked else 0
+        except Exception as e:
+            n, best = 0, 0
+        up = int(time.time() - PROCESS_START)
+        return (
+            f"📊 وضعیت:\n"
+            f"• توکن‌های فعال: {n}\n"
+            f"• بیشترین سهمیه باقی‌مانده: {best}s\n"
+            f"• هدف: {s['target']}px  • creativity: {s['creativity']}  • variant: {s['variant']}\n"
+            f"• زمان فعال بودن سرویس: {up}s"
+        )
+
+    if cmd == "creativity":
+        try:
+            v = int(args)
+        except ValueError:
+            return "مقدار creativity باید عدد صحیح بین ۰ تا ۸ باشد."
+        if not (0 <= v <= 8):
+            return "creativity فقط بین ۰ تا ۸ مجاز است."
+        _settings(user_id)["creativity"] = v
+        return f"✅ creativity روی {v} تنظیم شد."
+
+    if cmd == "variant":
+        v = args.strip().lower()
+        if v not in hf.VALID_VARIANTS:
+            return "variant معتبر نیست. یکی از: " + ", ".join(hf.VALID_VARIANTS)
+        _settings(user_id)["variant"] = v
+        return f"✅ variant روی «{v}» تنظیم شد."
+
+    if cmd == "target":
+        try:
+            t = int(args)
+        except ValueError:
+            return "target باید یکی از ۸۱۹۲، ۴۰۹۶ یا ۲۰۴۸ باشد."
+        if t not in VALID_TARGETS:
+            return "target فقط یکی از ۸۱۹۲، ۴۰۹۶ یا ۲۰۴۸ مجاز است."
+        _settings(user_id)["target"] = t
+        return f"✅ هدف ضلع بلند روی {t}px تنظیم شد."
+
+    # دستورات مدیریتی (نیاز به ادمین)
+    if cmd in ("addtoken", "addtokens", "tokens", "deltoken"):
+        if not is_admin(user_id):
+            return "❌ دسترسی مدیریت توکن ندارید. ادمین باید ابتدا /admin <رمز> را بزند."
+        try:
+            _ensure_store()
+        except Exception as e:
+            return f"❌ خطا در دسترسی به مخزن توکن: {str(e)[:160]}"
+
+        if cmd == "addtoken":
+            return await _do_addtoken(args.strip(), user_id)
+        if cmd == "addtokens":
+            content = args.strip()
+            if not content and reply_text:
+                content = reply_text.strip()
+            if not content:
+                pending_addtokens[user_id] = True
+                return "لطفاً توکن‌ها را (هر خط یک توکن) بفرستید، یا /cancel را بزنید."
+            return await _do_addtokens(content, user_id)
+        if cmd == "tokens":
+            return await _do_tokens()
+        if cmd == "deltoken":
+            return _do_deltoken(args.strip())
+
+    return HELP_TEXT
+
+
+async def _do_addtoken(token: str, user_id: int) -> str:
+    token = (token or "").strip()
+    if not token:
+        return "استفاده: /addtoken <توکن_HF>"
+    ok, msg = await _validate_token(token)
+    if not ok:
+        return f"❌ {msg}"
+    added = STORE.add(token)
+    if added:
+        return f"✅ توکن افزوده شد. {msg}\nتعداد کل توکن‌ها: {STORE.count()}"
+    return "⚠️ این توکن قبلاً اضافه شده است (تکراری)."
+
+
+async def _do_addtokens(content: str, user_id: int, clear_pending: bool = False) -> str:
+    if clear_pending:
+        pending_addtokens.pop(user_id, None)
+    tokens = [t.strip() for t in content.replace(",", "\n").splitlines() if t.strip()]
+    if not tokens:
+        return "هیچ توکنی یافت نشد."
+    added, skipped = STORE.add_many(tokens)
+    # اعتبارسنجی نمونه‌وار فقط اولین توکن جدید (برای سرعت)
+    sample_msg = ""
+    if added:
+        ok, m = await _validate_token(tokens[0])
+        sample_msg = f"\nنمونه اعتبارسنجی: {m}" if ok else ""
+    return (
+        f"✅ {added} توکن افزوده شد، {skipped} تکراری/نامعتبر نادیده گرفته شد."
+        f"{sample_msg}\nتعداد کل توکن‌ها: {STORE.count()}"
+    )
+
+
+async def _do_tokens() -> str:
+    view = STORE.indexed_view()
+    if not view:
+        return "هیچ توکنی ثبت نشده است. با /addtoken یا /addtokens شروع کنید."
+    lines = [f"🔑 تعداد توکن‌ها: {len(view)}\n"]
+    ranked = await ROUTER.rank_tokens() if len(view) else []
+    rem_by_idx = {i: rem for (i, rem, _t) in ranked}
+    for item in view:
+        rem = rem_by_idx.get(item["id"])
+        rem_s = f"سهمیه: {rem}s" if rem is not None else "سهمیه: (خطا/نامشخص)"
+        lines.append(f"  #{item['id']}  {item['mask']}  —  {rem_s}")
+    return "\n".join(lines)
+
+
+def _do_deltoken(arg: str) -> str:
+    try:
+        idx = int(arg)
+    except ValueError:
+        return "استفاده: /deltoken <شماره>"
+    ok = STORE.remove_by_index(idx)
+    if ok:
+        return f"✅ توکن #{idx} حذف شد. تعداد کل: {STORE.count()}"
+    return "❌ شماره توکن نامعتبر است. با /tokens شماره‌ها را ببینید."
+
+
+# ——————————————————— راه‌اندازی Bot API (aiogram) ———————————————————
+async def _aiogram_progress(message, text: str):
+    try:
+        await message.edit_text(text)
+    except Exception:
+        pass
+
+
+def start_bot_aiogram():
+    """راه‌اندازی ربات با aiogram و long-polling در نخ فعلی (داخل نخ پس‌زمینه اجرا شود)."""
+    from aiogram import Bot, Dispatcher
+    from aiogram.filters import Command
+    from aiogram.types import FSInputFile, Message
+    from aiogram.enums import ParseMode
+
+    bot = Bot(token=cfg.BOT_TOKEN)
+    dp = Dispatcher()
+
+    @dp.message(Command("start", "help"))
+    async def cmd_help(m: Message):
+        await m.answer(HELP_TEXT)
+
+    @dp.message(Command("admin", "counter", "status", "creativity", "variant",
+                         "target", "addtoken", "addtokens", "tokens", "deltoken"))
+    async def cmd_general(m: Message):
+        reply_text = None
+        if m.reply_to_message and m.reply_to_message.text:
+            reply_text = m.reply_to_message.text
+        out = await handle_command(m.text, m.from_user.id, reply_text)
+        await m.answer(out)
+
+    @dp.message(lambda m: (m.document and m.document.mime_type and m.document.mime_type.startswith("image"))
+                or m.photo)
+    async def cmd_image(m: Message):
+        # دانلود فایل (Document اولویت دارد تا فشرده نشود)
+        doc = m.document or m.photo[-1]
+        import tempfile, os
+        suffix = ".png" if (m.document and m.document.mime_type == "image/png") else ".img"
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        tmp_path = tmp.name
+        tmp.close()
+        await bot.download(doc.file_id, destination=tmp_path)
+
+        status = await m.answer("📥 تصویر دریافت شد. در صف قرار گرفت…")
+        async with JOB_SEM:
+            try:
+                jpg = await process_image(
+                    m.from_user.id, tmp_path,
+                    progress=lambda t: _aiogram_progress(status, t),
+                )
+            except Exception as e:
+                await status.edit_text(f"❌ خطا در پردازش: {str(e)[:300]}")
+                return
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+        await bot.send_document(
+            m.chat.id, FSInputFile(jpg),
+            caption=f"✅ آپ‌اسکیل انجام شد: {os.path.basename(jpg)}",
+        )
+        try:
+            os.remove(jpg)
+        except Exception:
+            pass
+
+    async def _run():
+        await dp.start_polling(bot)
+
+    asyncio.run(_run())
+
+
+# ——————————————————— راه‌اندازی MTProto (Telethon، اختیاری) ———————————————————
+def start_bot_telethon():
+    """راه‌اندازی حالت Userbot با Telethon (فقط اگر تنظیمات موجود باشد)."""
+    from telethon import TelegramClient, events
+
+    client = TelegramClient(
+        "bot_session", int(cfg.TG_API_ID), cfg.TG_API_HASH,
+        loop=asyncio.new_event_loop(),
+    )
+
+    @client.on(events.NewMessage(pattern=r"^/(start|help|admin|counter|status|creativity|variant|target|addtoken|addtokens|tokens|deltoken)\b"))
+    async def on_cmd(event):
+        out = await handle_command(event.message.message, event.sender_id)
+        await event.reply(out)
+
+    @client.on(events.NewMessage(func=lambda e: (e.photo) or
+                                 (e.document and e.document.mime_type and e.document.mime_type.startswith("image"))))
+    async def on_img(event):
+        import os, tempfile
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".png")
+        tmp_path = tmp.name
+        tmp.close()
+        await event.download_media(file=tmp_path)
+        status = await event.reply("📥 دریافت شد. در صف…")
+        async with JOB_SEM:
+            try:
+                jpg = await process_image(
+                    event.sender_id, tmp_path,
+                    progress=lambda t: status.edit(text=t),
+                )
+            except Exception as e:
+                await status.edit(text=f"❌ خطا: {str(e)[:300]}")
+                return
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+        await client.send_file(event.sender_id, jpg, caption="✅ آپ‌اسکیل انجام شد.")
+        try:
+            os.remove(jpg)
+        except Exception:
+            pass
+
+    client.start()
+    client.run_until_disconnected()
+
+
+# ——————————————————— نقطه ورود ———————————————————
+def run():
+    """انتخاب و اجرای حالت تلگرام مناسب (در یک نخ پس‌زمینه فراخوانی شود)."""
+    mode = (cfg.TELEGRAM_MODE or "bot").lower()
+    if mode == "user" and cfg.TG_API_ID and cfg.TG_API_HASH and cfg.TG_SESSION:
+        # TELEGRAM_MODE=user نیاز به نشست از پیش ساخته‌شده دارد؛ session رشته‌ای را می‌پذیرد
+        import os as _os
+        _os.environ.setdefault("TELETHON_SESSION", cfg.TG_SESSION)
+        start_bot_telethon()
+    elif cfg.BOT_TOKEN:
+        start_bot_aiogram()
+    else:
+        # هیچ توکن رباتی تنظیم نشده — فقط رابط وب/ثانیه‌شمار فعال است
+        import logging
+        logging.getLogger("telegram").warning(
+            "BOT_TOKEN تنظیم نشده؛ ربات تلگرام اجرا نمی‌شود (رابط وب فعال می‌ماند)."
+        )

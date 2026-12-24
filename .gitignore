@@ -1,0 +1,28 @@
+# محیط پایتون
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# متغیرهای محیطی محلی (حاوی رازها — هرگز کامیت نشود)
+.env
+.env.local
+
+# فایل‌های موقت و خروجی‌ها
+*.tmp
+*.png
+*.jpg
+*.jpeg
+*.webp
+tokens.enc.json
+bot_session*
+
+# ابزارها
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# سیستم‌های دیگر
+.DS_Store
+node_modules/

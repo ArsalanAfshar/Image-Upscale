@@ -1,0 +1,24 @@
+# وابستگی‌های پروژه ربات آپ‌اسکیل تصویر ۱k→۸k
+# نصب: pip install -r requirements.txt
+
+# رابط وب و میزبانی روی HF Space (Gradio SDK)
+gradio==4.44.1
+
+# بات تلگرام (حالت پیش‌فرض، مطابق ToS)
+aiogram>=3.12.0
+
+# حالت اختیاری MTProto / Userbot (فقط در صورت تنظیم TELEGRAM_MODE=user)
+telethon>=1.34.0
+
+# پردازش تصویر (تبدیل PNG→JPG)
+pillow>=10.3.0
+
+# فراخوانی‌های HTTP به Space رسمی HF
+requests>=2.31.0
+
+# ذخیره پایدار توکن‌ها در Dataset خصوصی HF (رمزنگاری Fernet)
+huggingface_hub>=0.23.0
+cryptography>=42.0.0
+
+# بارگذاری تنظیمات محلی از .env (اختیاری در توسعه)
+python-dotenv>=1.0.0

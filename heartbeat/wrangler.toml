@@ -1,0 +1,21 @@
+# پیکربندی Cloudflare Worker برای Heartbeat
+# نصب: npm install -g wrangler
+# متغیر محیطی SPACE_URL را تنظیم کنید:
+#   wrangler secret put SPACE_URL   (مقدار: https://user-space.hf.space)
+# یا در خط فرمان:
+#   npx wrangler dev --var SPACE_URL:https://user-space.hf.space
+# انتشار:
+#   npx wrangler deploy
+
+name = "upscale-heartbeat"
+main = "worker.js"
+compatibility_date = "2024-09-23"
+
+# Cron Trigger رایگان: هر ۱۵ دقیقه یک بار
+# (می‌توانید به ۱۰ دقیقه کاهش دهید: "10 * * * *")
+[triggers]
+crons = ["*/15 * * * *"]
+
+# متغیر محیطی (در صورت عدم استفاده از secret)
+# [vars]
+# SPACE_URL = "https://user-space.hf.space"
