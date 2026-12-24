@@ -16,6 +16,18 @@ import time
 from typing import Optional
 
 import gradio as gr
+
+import spaces  # پکیج ZeroGPU (در requirements.txt است)
+
+
+@spaces.GPU
+def _zerogpu_placeholder():
+    """
+    فقط برای سازگاری با ZeroGPU: پلتفرم وجود حداقل یک تابع با @spaces.GPU را
+    هنگام startup بررسی می‌کند. این تابع هرگز صدا زده نمی‌شود و GPU یا سهمیه مصرف نمی‌کند.
+    پردازش واقعی روی Space رسمی Kandinsky انجام می‌شود.
+    """
+    return None
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 

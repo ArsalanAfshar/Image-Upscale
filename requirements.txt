@@ -4,6 +4,9 @@
 # رابط وب و میزبانی روی HF Space (Gradio SDK)
 gradio==4.44.1
 
+# ZeroGPU: شناسایی تابع @spaces.GPU هنگام startup
+spaces==0.52.1
+
 # بات تلگرام (حالت پیش‌فرض، مطابق ToS)
 aiogram>=3.12.0
 
