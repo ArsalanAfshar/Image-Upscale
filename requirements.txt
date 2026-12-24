@@ -17,7 +17,7 @@ pillow>=10.3.0
 requests>=2.31.0
 
 # ذخیره پایدار توکن‌ها در Dataset خصوصی HF (رمزنگاری Fernet)
-huggingface_hub>=0.23.0
+huggingface_hub==0.25.2  # gradio 4.44 نیاز به HfFolder دارد (در نسخه‌های جدیدتر حذف شده)
 cryptography>=42.0.0
 
 # بارگذاری تنظیمات محلی از .env (اختیاری در توسعه)
