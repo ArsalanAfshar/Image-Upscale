@@ -48,6 +48,22 @@ def _is_quota_error(text: str) -> bool:
     return ("quota" in t) or ("illegal duration" in t) or ("over quota" in t)
 
 
+def _is_quota_status(r) -> bool:
+    """
+    تشخیص خطای سهمیه فقط از روی پاسخ غیرموفق.
+    توجه: پاسخ موفق (200) حتی اگر متنش کلمه‌ی quota داشته باشد، خطا محسوب نمی‌شود.
+    در پاسخ‌های stream، متن را نمی‌خوانیم تا جریان SSE خراب نشود.
+    """
+    if r.status_code in (402, 429):
+        return True
+    if r.status_code == 200:
+        return False
+    try:
+        return _is_quota_error(r.text[:500])
+    except Exception:
+        return False
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -65,7 +81,7 @@ def upload_image(file_path: str, token: str) -> str:
             files=files,
             timeout=UPLOAD_TIMEOUT,
         )
-    if r.status_code == 402 or r.status_code == 429 or _is_quota_error(r.text):
+    if _is_quota_status(r):
         raise QuotaExceededError(f"upload: {r.status_code} {r.text[:200]}")
     if r.status_code != 200:
         raise HFClientError(f"upload failed: {r.status_code} {r.text[:200]}")
@@ -99,7 +115,7 @@ def enhance_call(source_path: str, scale: int, creativity: int, variant: str, to
         json=payload,
         timeout=CALL_TIMEOUT,
     )
-    if r.status_code == 402 or r.status_code == 429 or _is_quota_error(r.text):
+    if _is_quota_status(r):
         raise QuotaExceededError(f"enhance: {r.status_code} {r.text[:200]}")
     if r.status_code != 200:
         raise HFClientError(f"enhance failed: {r.status_code} {r.text[:200]}")
@@ -138,7 +154,7 @@ def read_result(event_id: str, token: str) -> Tuple[str, Optional[dict]]:
     with requests.get(
         url, headers=_headers(token), stream=True, timeout=SSE_TIMEOUT
     ) as r:
-        if r.status_code == 402 or r.status_code == 429 or _is_quota_error(r.text):
+        if _is_quota_status(r):
             raise QuotaExceededError(f"sse: {r.status_code}")
         if r.status_code != 200:
             raise HFClientError(f"sse failed: {r.status_code} {r.text[:200]}")
@@ -183,7 +199,7 @@ def download_image(image_url: str, token: str, dest_path: str) -> str:
     else:
         url = image_url
     r = requests.get(url, headers=_headers(token), stream=True, timeout=UPLOAD_TIMEOUT)
-    if r.status_code == 402 or r.status_code == 429 or _is_quota_error(r.text):
+    if _is_quota_status(r):
         raise QuotaExceededError(f"download: {r.status_code}")
     if r.status_code != 200:
         raise HFClientError(f"download failed: {r.status_code}")
@@ -215,7 +231,7 @@ def quota(token: str, timeout: float = 20) -> dict:
         headers=_headers(token),
         timeout=timeout,
     )
-    if r.status_code == 402 or r.status_code == 429 or _is_quota_error(r.text):
+    if _is_quota_status(r):
         raise QuotaExceededError(f"quota: {r.status_code} {r.text[:200]}")
     if r.status_code != 200:
         raise HFClientError(f"quota: {r.status_code} {r.text[:200]}")
