@@ -103,35 +103,38 @@ async def _validate_token(token: str) -> tuple:
 
 
 # ——————————————————— هسته پردازش تصویر ———————————————————
-async def _enhance_step(current_path: str, factor: int, settings: dict, excluded: set) -> str:
-    """یک گام آپ‌اسکیل با چرخش خودکار بین توکن‌ها در صورت خطای سهمیه."""
+async def _enhance_step(current_path: str, factor: int, settings: dict, need: int) -> dict:
+    """
+    یک گام آپ‌اسکیل با انتخاب هوشمند اکانت بر اساس سقف رزرو «need».
+    خروجی: dict با کلیدهای path, token_index, reserved, used (مصرف واقعی یا None).
+    خطای سهمیه‌ی یک اکانت فقط برای همین گام آن اکانت را کنار می‌گذارد.
+    """
     store = _ensure_store()
+    excluded: set = set()
     max_attempts = max(1, store.count())
-    attempts = 0
     last_err = "ناشناخته"
-    while attempts < max_attempts:
-        attempts += 1
-        token, idx = await ROUTER.best_token(exclude=excluded)
-        if token is None:
-            raise HFClientError("هیچ توکن معتبری در دسترس نیست.")
+    for attempt in range(1, max_attempts + 1):
+        # NoQuotaError بی‌درنگ بالا می‌آید و درخواست بی‌فایده فرستاده نمی‌شود
+        token, idx, rem_before = await ROUTER.pick_for_step(need, exclude=excluded)
         try:
             src = await asyncio.to_thread(hf.upload_image, current_path, token)
             ev = await asyncio.to_thread(
                 hf.enhance_call, src, factor, settings["creativity"], settings["variant"], token
             )
             url, _info = await asyncio.to_thread(hf.read_result, ev, token)
-            out_p = current_path.rsplit(".", 1)[0] + f".step{attempts}.png"
+            out_p = current_path.rsplit(".", 1)[0] + f".step{attempt}.png"
             await asyncio.to_thread(hf.download_image, url, token, out_p)
-            return out_p
         except QuotaExceededError as e:
             excluded.add(idx)
             last_err = str(e)
             continue
         except HFClientError as e:
-            # خطای دیگر (مثلاً شبکه) — یک بار دیگر با توکن بعدی تلاش می‌کنیم
             excluded.add(idx)
             last_err = str(e)
             continue
+        rem_after = await ROUTER.remaining_of(token)
+        used = (rem_before - rem_after) if rem_after >= 0 else None
+        return {"path": out_p, "token_index": idx, "reserved": need, "used": used}
     raise HFClientError(f"تمام تلاش‌ها با خطا مواجه شدند (آخرین خطا: {last_err[:120]})")
 
 
@@ -178,16 +181,25 @@ async def process_image(
     await progress("\n".join(lines))
 
     current = file_path
-    excluded: set = set()
     done_up = 0
+    cw, ch = w, h
     for kind, val in ops:
         if kind == "resize":
             await progress(f"کوچک‌کردن میانی به {val[0]}×{val[1]} …")
             current = await asyncio.to_thread(_resize_file, current, val)
+            cw, ch = val
         else:
             done_up += 1
-            await progress(f"گام {done_up}/{up_count}: آپلود + اجرا با فاکتور ×{val} …")
-            current = await _enhance_step(current, val, settings, excluded)
+            need = planner.step_duration(cw, ch, val)
+            await progress(f"گام {done_up}/{up_count}: ×{val} (رزرو {need}s) — انتخاب اکانت …")
+            res = await _enhance_step(current, val, settings, need)
+            current = res["path"]
+            used = "نامشخص" if res["used"] is None else f"{res['used']}s"
+            await progress(
+                f"گام {done_up}/{up_count} انجام شد: رزرو {res['reserved']}s، "
+                f"مصرف واقعی {used}، اکانت #{res['token_index']}"
+            )
+            cw, ch = cw * val, ch * val
 
     await progress("تبدیل خروجی نهایی به JPG (quality=90) …")
     return convert_to_jpg(current)

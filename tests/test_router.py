@@ -76,3 +76,32 @@ def test_router_fallback_when_all_excluded():
     token, idx = asyncio.run(router.best_token(exclude={0, 1}, quota_fn=qf))
     assert token is None
     assert idx == -1
+
+
+def test_pick_for_step_best_fit_keeps_big_accounts():
+    from bot.router import NoQuotaError
+    store = _make_store(["hf_A", "hf_B", "hf_C"])
+    router = TokenRouter(store)
+    # need=30 → حداقل ۳۵ لازم است؛ از بین کافی‌ها کمترین باقی‌مانده
+    remap = {"hf_A": 300, "hf_B": 40, "hf_C": 36}
+    t, idx, rem = asyncio.run(router.pick_for_step(30, quota_fn=_fake_quota(remap)))
+    assert t == "hf_C" and idx == 2 and rem == 36
+
+
+def test_pick_for_step_respects_safety_margin():
+    store = _make_store(["hf_A"])
+    router = TokenRouter(store)
+    # need=30 با حاشیه‌ی ۵ → باقی‌مانده‌ی ۳۴ کافی نیست
+    import pytest
+    from bot.router import NoQuotaError
+    with pytest.raises(NoQuotaError):
+        asyncio.run(router.pick_for_step(30, quota_fn=_fake_quota({"hf_A": 34})))
+
+
+def test_pick_for_step_fails_fast_when_no_account_fits():
+    import pytest
+    from bot.router import NoQuotaError
+    store = _make_store(["hf_A", "hf_B"])
+    router = TokenRouter(store)
+    with pytest.raises(NoQuotaError):
+        asyncio.run(router.pick_for_step(106, quota_fn=_fake_quota({"hf_A": 50, "hf_B": 90})))

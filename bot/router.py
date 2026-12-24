@@ -16,6 +16,13 @@ from typing import Callable, List, Optional, Tuple
 import bot.hf_client as hf
 from bot.token_store import TokenStore
 
+# حاشیه‌ی امن بالای سقف رزرو هر گام (ثانیه) تا لبه‌ی دقت اندازه‌گیری خطا نخوریم
+SAFETY_MARGIN = 5
+
+
+class NoQuotaError(RuntimeError):
+    """هیچ اکانتی سهمیه‌ی کافی برای یک گام ندارد (بدون درخواست بی‌فایده)."""
+
 
 async def read_quota_safe(token: str, quota_fn: Callable = hf.quota, timeout: float = 15) -> Tuple[int, Optional[dict]]:
     """
@@ -107,3 +114,28 @@ class TokenRouter:
 
         results = await asyncio.gather(*[_one(i, t) for i, t in enumerate(tokens)])
         return dict(results)
+
+    async def pick_for_step(self, need: int, exclude: Optional[set] = None,
+                            quota_fn: Callable = hf.quota) -> Tuple[str, int, int]:
+        """
+        انتخاب اکانت برای یک گام با سقف رزرو «need» ثانیه.
+        قانون: باقی‌مانده >= need + SAFETY_MARGIN، و از بین کافی‌ها «کمترین باقی‌مانده»
+        (بهترین تطبیق) تا اکانت‌های بزرگ برای گام‌های بزرگ بمانند.
+        خروجی: (token, index, remaining_before)
+        """
+        required = int(need) + SAFETY_MARGIN
+        ranked = await self.rank_tokens(exclude=exclude, quota_fn=quota_fn)
+        eligible = [x for x in ranked if x[1] >= required]
+        if not eligible:
+            best = ranked[0][1] if ranked else 0
+            raise NoQuotaError(
+                f"هیچ اکانتی سهمیه‌ی کافی ({required}s) ندارد؛ "
+                f"بیشترین باقی‌مانده: {best}s. تا ریست سهمیه صبر کنید یا توکن اضافه کنید."
+            )
+        i, rem, t = min(eligible, key=lambda x: x[1])
+        return t, i, rem
+
+    async def remaining_of(self, token: str, quota_fn: Callable = hf.quota) -> int:
+        """خواندن باقی‌مانده‌ی یک توکن (برای اندازه‌گیری مصرف واقعی). -1 در صورت خطا."""
+        rem, _ = await read_quota_safe(token, quota_fn)
+        return rem
