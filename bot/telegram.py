@@ -152,50 +152,55 @@ async def process_image(
     with Image.open(file_path) as im:
         w, h = im.size
 
-    # تعیین خودکار: اندازه‌ی ورودی → بهترین برنامه (با کوچک‌کردن احتمالی ورودی)
-    resize_to, factors, cost, final = planner.plan_pipeline(w, h, target)
+    # تعیین خودکار: اندازه‌ی ورودی → کم‌هزینه‌ترین برنامه (شامل کوچک‌کردن میانی در صورت نیاز)
+    ops, cost, final = planner.plan_ops(w, h, target)
 
-    if not factors:
+    if not ops:
         await progress(
-            f"تصویر ورودی ({w}×{h}) از هدف ({target}px) بزرگتر/مساوی است؛ "
+            f"تصویر ورودی ({w}×{h}) از هدف ({target}px) بزرگ‌تر یا مساوی است؛ "
             f"بدون آپ‌اسکیل به JPG تبدیل می‌شود."
         )
         return convert_to_jpg(file_path)
 
-    head = f"تصویر ورودی: {w}×{h}\n"
-    if resize_to:
-        # برای رسیدن به هدف، ورودی قبل از آپ‌اسکیل کوچک می‌شود (سقف فاکتور)
-        with Image.open(file_path) as im:
-            im = im.convert("RGB")
-            small = im.resize(resize_to, Image.LANCZOS)
-            small_path = os.path.splitext(file_path)[0] + ".resized.png"
-            small.save(small_path, "PNG")
-        file_path = small_path
-        head += f"برای رسیدن به هدف، ابتدا به {resize_to[0]}×{resize_to[1]} کوچک می‌شود.\n"
-        w, h = resize_to
-
-    plan_lines = []
-    steps = planner.build_steps(w, h, factors)
-    for i, s_ in enumerate(steps, 1):
-        plan_lines.append(
-            f"  گام {i}: ×{s_.scale}  ({s_.in_size[0]}×{s_.in_size[1]} → "
-            f"{s_.out_size[0]}×{s_.out_size[1]})  ≈ {s_.duration}s"
-        )
-    await progress(
-        head
-        + f"برنامه آپ‌اسکیل به {final[0]}×{final[1]} (هدف {target}px):\n"
-        + "\n".join(plan_lines)
-        + f"\nمجموع رزرو سهمیه: {cost} ثانیه GPU. شروع…"
-    )
+    lines = [f"تصویر ورودی: {w}×{h}", f"برنامه تا هدف {target}px (خروجی نهایی {final[0]}×{final[1]}):"]
+    cw, ch = w, h
+    up_count = 0
+    for kind, val in ops:
+        if kind == "up":
+            up_count += 1
+            ow, oh = cw * val, ch * val
+            lines.append(f"  • آپ‌اسکیل ×{val}: {cw}×{ch} → {ow}×{oh}")
+            cw, ch = ow, oh
+        else:
+            lines.append(f"  • کوچک‌کردن میانی به {val[0]}×{val[1]} (سقف ورودی دمو)")
+            cw, ch = val
+    lines.append(f"مجموع رزرو سهمیه: {cost} ثانیه GPU. شروع…")
+    await progress("\n".join(lines))
 
     current = file_path
     excluded: set = set()
-    for i, f in enumerate(factors, 1):
-        await progress(f"گام {i}/{len(factors)}: آپلود + اجرا با فاکتور ×{f} …")
-        current = await _enhance_step(current, f, settings, excluded)
+    done_up = 0
+    for kind, val in ops:
+        if kind == "resize":
+            await progress(f"کوچک‌کردن میانی به {val[0]}×{val[1]} …")
+            current = await asyncio.to_thread(_resize_file, current, val)
+        else:
+            done_up += 1
+            await progress(f"گام {done_up}/{up_count}: آپلود + اجرا با فاکتور ×{val} …")
+            current = await _enhance_step(current, val, settings, excluded)
 
     await progress("تبدیل خروجی نهایی به JPG (quality=90) …")
     return convert_to_jpg(current)
+
+
+def _resize_file(path: str, size: tuple) -> str:
+    """کوچک‌کردن PNG به ابعاد مشخص و برگرداندن مسیر فایل جدید."""
+    from PIL import Image
+    out = os.path.splitext(path)[0] + f".r{size[0]}x{size[1]}.png"
+    with Image.open(path) as im:
+        im = im.convert("RGB").resize(size, Image.LANCZOS)
+        im.save(out, "PNG")
+    return out
 
 
 # ——————————————————— هسته دستورات ———————————————————

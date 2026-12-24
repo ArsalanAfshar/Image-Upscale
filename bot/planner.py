@@ -177,64 +177,83 @@ def estimate_total(width: int, height: int, target_long: int = 8192) -> Tuple[Li
     return factors, cost, (w, h)
 
 
-def _reaches(width: int, height: int, factors: List[int], target_long: int) -> bool:
-    w, h = int(width), int(height)
-    for f in factors:
-        if long_side((w, h)) > SCALE_INPUT_LIMIT.get(f, 0):
-            return False
-        w, h = w * f, h * f
-    return long_side((w, h)) >= target_long
+
+def _resize_to_limit(w: int, h: int, limit: int) -> Tuple[int, int]:
+    """کوچک‌کردن (حفظ نسبت ابعاد) تا ضلع بلند به limit برسد."""
+    r = limit / max(w, h)
+    return max(1, round(w * r)), max(1, round(h * r))
 
 
-def plan_pipeline(width: int, height: int, target_long: int = 8192):
+def plan_ops(width: int, height: int, target_long: int = 8192):
     """
-    برنامه‌ی کامل پردازش، شامل کوچک‌کردن احتمالی ورودی.
+    برنامه‌ی کامل پردازش به‌صورت دنباله‌ی عملیات، با جستجوی کم‌هزینه‌ترین مسیر.
 
-    خروجی: (resize_to, factors, cost, final)
-      • resize_to: None یا (w, h) — اگر ورودی قبل از آپ‌اسکیل باید کوچک شود.
-      • factors:  زنجیره‌ی فاکتورها (مثلاً [2, 4]).
-      • cost:     مجموع ثانیه‌های رزرو سهمیه.
-      • final:    ابعاد نهایی خروجی.
+    هر عملیات یکی از این دو است:
+      ("up", f)            آپ‌اسکیل با فاکتور f ∈ {2, 4}
+      ("resize", (w, h))   کوچک‌کردن میانی تا ابعاد مشخص (برای عبور از سقف ورودی دمو)
 
-    اگر مسیر مستقیم به هدف برسد، resize_to=None است. در غیر این صورت، بهترین
-    کوچک‌کردن (کم‌هزینه‌ترین، و در صورت تساوی بزرگ‌ترین ابعاد) انتخاب می‌شود.
+    خروجی: (ops, cost_seconds, (final_w, final_h))
+    هزینه‌ی سهمیه فقط از گام‌های "up" محاسبه می‌شود. در تساوی هزینه، مسیری که
+    کمترین کوچک‌کردن را دارد انتخاب می‌شود (کیفیت بیشتر).
     """
-    w, h = int(width), int(height)
-    if long_side((w, h)) >= target_long:
-        return None, [], 0, (w, h)
+    import heapq
 
-    factors = plan_chain(w, h, target_long)
-    if _reaches(w, h, factors, target_long):
-        cost = estimate_cost(w, h, factors)
-        return None, factors, cost, _final_size(w, h, factors)
+    start = (int(width), int(height))
+    if max(start) >= target_long:
+        return [], 0, start
 
-    # مسیر مستقیم نمی‌رسد: کوچک‌کردن ورودی به سقف هر فاکتور و بررسی دوباره
-    candidates = []
-    for f in UPSCALE_FACTORS:
-        limit = SCALE_INPUT_LIMIT.get(f, 0)
-        L = long_side((w, h))
-        if L <= limit:
+    INF = (float("inf"), float("inf"))
+    best = {start: (0, 0)}           # state -> (ثانیه GPU، تعداد کوچک‌کردن)
+    prev = {}                        # state -> (state قبلی، عملیات)
+    heap = [((0, 0), start)]
+
+    goal = None
+    while heap:
+        cost, state = heapq.heappop(heap)
+        if cost > best.get(state, INF):
             continue
-        ratio = limit / L
-        nw, nh = max(1, round(w * ratio)), max(1, round(h * ratio))
-        fac = plan_chain(nw, nh, target_long)
-        if _reaches(nw, nh, fac, target_long):
-            cost = estimate_cost(nw, nh, fac)
-            candidates.append((cost, -long_side((nw, nh)), (nw, nh), fac))
+        if max(state) >= target_long:
+            goal = state             # اولین هدفی که از هیپ خارج شود، بهینه است
+            break
 
-    if not candidates:
-        # هیچ مسیری پیدا نشد؛ همان مسیر حریصانه را برمی‌گردانیم
-        cost = estimate_cost(w, h, factors)
-        return None, factors, cost, _final_size(w, h, factors)
+        w, h = state
+        L = max(state)
+        for f in UPSCALE_FACTORS:
+            limit = SCALE_INPUT_LIMIT.get(f, 0)
+            if L <= limit:
+                ns = (w * f, h * f)
+                if max(ns) > MAX_LONG_SIDE:
+                    continue
+                nc = (cost[0] + step_duration(w, h, f), cost[1])
+                op = ("up", f)
+            else:
+                ns = _resize_to_limit(w, h, limit)
+                nc = (cost[0], cost[1] + 1)
+                op = ("resize", ns)
+            if nc < best.get(ns, INF):
+                best[ns] = nc
+                prev[ns] = (state, op)
+                heapq.heappush(heap, (nc, ns))
 
-    candidates.sort(key=lambda t: (t[0], t[1]))
-    cost, _, (nw, nh), fac = candidates[0]
-    resize_to = (nw, nh) if (nw, nh) != (w, h) else None
-    return resize_to, fac, cost, _final_size(nw, nh, fac)
+    if goal is None:
+        raise ValueError(
+            f"برای رسیدن از {start[0]}×{start[1]} به {target_long}px مسیر معتبری پیدا نشد."
+        )
 
+    ops = []
+    s_ = goal
+    while s_ != start:
+        pstate, op = prev[s_]
+        ops.append(op)
+        s_ = pstate
+    ops.reverse()
 
-def _final_size(width: int, height: int, factors: List[int]) -> Tuple[int, int]:
-    w, h = int(width), int(height)
-    for f in factors:
-        w, h = w * f, h * f
-    return w, h
+    cost_sec = 0
+    w, h = start
+    for kind, val in ops:
+        if kind == "up":
+            cost_sec += step_duration(w, h, val)
+            w, h = w * val, h * val
+        else:
+            w, h = val
+    return ops, cost_sec, (w, h)

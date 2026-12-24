@@ -56,23 +56,24 @@ def test_step_duration_formula():
     assert p.step_duration(4096, 4096, 2) == 106
 
 
-def test_plan_pipeline_1k_unchanged():
-    resize, factors, cost, final = p.plan_pipeline(1024, 1024, 8192)
-    assert resize is None and factors == [2, 4] and cost == 136 and final == (8192, 8192)
+
+def test_plan_ops_1k_unchanged():
+    ops, cost, final = p.plan_ops(1024, 1024, 8192)
+    assert ops == [("up", 2), ("up", 4)] and cost == 136 and final == (8192, 8192)
 
 
-def test_plan_pipeline_2560_resizes_then_reaches_8k():
-    # مسیر مستقیم (×۲ → ۵۱۲۰) به ۸k نمی‌رسد؛ باید ابتدا کوچک شود
-    resize, factors, cost, final = p.plan_pipeline(2560, 2560, 8192)
-    assert resize is not None
-    assert final[0] == 8192
-    assert factors and factors[-1] in (2, 4)
+def test_plan_ops_2560_resizes_before_4x():
+    ops, cost, final = p.plan_ops(2560, 2560, 8192)
+    assert final == (8192, 8192)
+    assert ("resize", (2048, 2048)) in ops
 
 
-def test_plan_pipeline_non_square_reaches_long_side_8k():
-    resize, factors, cost, final = p.plan_pipeline(3000, 2000, 8192)
-    assert max(final) == 8192 or max(final) >= 8192
+def test_plan_ops_1280x720_reaches_8k_not_5k():
+    # مسیر قدیمی به ۵۱۲۰ ختم می‌شد؛ حالا باید ضلع بلند ۸۱۹۲ برسد
+    ops, cost, final = p.plan_ops(1280, 720, 8192)
+    assert max(final) >= 8192
+    assert any(kind == "resize" for kind, _ in ops)
 
 
-def test_plan_pipeline_already_big_enough():
-    assert p.plan_pipeline(9000, 9000, 8192)[1] == []
+def test_plan_ops_already_big_enough():
+    assert p.plan_ops(9000, 9000, 8192)[0] == []
