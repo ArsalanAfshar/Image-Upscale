@@ -22,7 +22,7 @@ import bot.config as cfg
 import bot.planner as planner
 import bot.hf_client as hf
 from bot.hf_client import HFClientError, QuotaExceededError
-from bot.router import TokenRouter
+from bot.router import NoQuotaError, TokenRouter
 from bot.token_store import TokenStore
 
 # ——————————————————— وضعیت سراسری در حافظه ———————————————————
@@ -55,9 +55,9 @@ def _ensure_store() -> TokenStore:
 
 
 def is_admin(user_id: int) -> bool:
-    # اگر ADMIN_SECRET تنظیم نشده باشد، برای راحتی تک‌کاربره همه ادمین هستند.
+    # بدون ADMIN_SECRET هیچ‌کس ادمین نیست (امنیت پیش‌فرض)
     if not cfg.ADMIN_SECRET:
-        return True
+        return False
     # فهرست ادمین‌ها در Dataset رمزنگاری‌شده ذخیره می‌شود تا بعد از restart حفظ شود
     try:
         return _ensure_store().is_admin_id(user_id)
@@ -217,29 +217,49 @@ def _resize_file(path: str, size: tuple) -> str:
 
 # ——————————————————— هسته دستورات ———————————————————
 HELP_TEXT = """\
-🤖 ربات آپ‌اسکیل تصویر ۱k→۸k (Kandinsky ImageSR 2.0)
+سلام! 👋
 
-دستورات:
-/start یا /help — نمایش این راهنما
-/addtoken <توکن> — افزودن یک توکن HF (فقط ادمین)
-/addtokens — افزودن چند توکن هم‌زمان (هر خط یک توکن؛ فقط ادمین)
-/tokens — لیست توکن‌ها + سهمیه باقی‌مانده
-/deltoken <شماره> — حذف یک توکن
-/status — وضعیت تنظیمات و سرویس
-/creativity <0-8> — میزان خلاقیت مدل (پیش‌فرض ۴)
-/variant <نام> — حالت: flash/original/flash-taef1/original-taef1
-/target <8192|4096|2048> — هدف ضلع بلند (پیش‌فرض ۸۱۹۲)
-/counter — وضعیت ثانیه‌شمار و بیدار بودن سرویس
+برای ارتقای کیفیت تصویر تا ۸K، عکس خود را به‌صورت **فایل** بفرستید.
+خروجی به‌صورت فایل JPG برای شما ارسال می‌شود.
 
-برای آپ‌اسکیل، عکس را به صورت Document (فایل) بفرستید.
+📎 ← File  (نه Photo؛ در حالت Photo تلگرام کیفیت را کم می‌کند)
 """
+
+HELP_TEXT_ADMIN = HELP_TEXT + """
+— بخش مدیریت —
+/tokens — لیست توکن‌ها و سهمیه
+/addtoken <توکن> — افزودن یک توکن
+/addtokens — افزودن چند توکن (هر خط یکی)
+/deltoken <شماره> — حذف توکن
+/status — وضعیت سرویس
+/counter — ثانیه‌شمار سرویس
+/creativity <0-8>
+/variant <نام>
+/target <8192|4096|2048>
+"""
+
+USER_COMMANDS = [("start", "شروع"), ("help", "راهنما")]
+ADMIN_COMMANDS = USER_COMMANDS + [
+    ("tokens", "لیست توکن‌ها و سهمیه"),
+    ("addtoken", "افزودن توکن"),
+    ("addtokens", "افزودن چند توکن"),
+    ("deltoken", "حذف توکن"),
+    ("status", "وضعیت سرویس"),
+    ("counter", "ثانیه‌شمار سرویس"),
+    ("creativity", "تنظیم خلاقیت"),
+    ("variant", "تنظیم حالت"),
+    ("target", "تنظیم هدف"),
+    ("admin", "ورود ادمین"),
+]
+ADMIN_ONLY_CMDS = {"addtoken", "addtokens", "tokens", "deltoken", "status",
+                   "counter", "creativity", "variant", "target"}
 
 
 async def handle_command(text: str, user_id: int, reply_text: Optional[str] = None) -> str:
     """پردازش یک دستور و برگرداندن متن پاسخ. reply_text: متن پیامی که به آن پاسخ داده شده."""
     text = (text or "").strip()
     if not text:
-        return HELP_TEXT
+        return HELP_TEXT_ADMIN if is_admin(user_id) else HELP_TEXT
 
     # حالت در انتظار دریافت چند توکن (پس از /addtokens بدون آرگومان)
     # دستورات (شروع‌شده با /) همیشه اولویت دارند و حالت انتظار را پاک می‌کنند.
@@ -257,20 +277,24 @@ async def handle_command(text: str, user_id: int, reply_text: Optional[str] = No
     args = text[len(parts[0]):].strip() if len(parts) > 1 else ""
 
     if cmd in ("start", "help"):
-        return HELP_TEXT
+        return HELP_TEXT_ADMIN if is_admin(user_id) else HELP_TEXT
 
     if cmd == "admin":
         if not cfg.ADMIN_SECRET:
-            return "ADMIN_SECRET تنظیم نشده؛ در حالت تک‌کاربره همه ادمین هستند."
+            return "این قابلیت فعال نیست."
         if args.strip() == cfg.ADMIN_SECRET:
             try:
                 _ensure_store().add_admin(user_id)
             except Exception as e:
-                return f"❌ ذخیره‌ی ادمین ناموفق بود: {str(e)[:160]}"
-            return "✅ شما به عنوان ادمین تأیید شدید و این تأیید ذخیره شد (بعد از restart هم باقی می‌ماند)."
-        return "❌ رمز عبور ادمین اشتباه است."
+                return f"خطا در ذخیره‌ی دسترسی: {str(e)[:160]}"
+            return "✅ دسترسی مدیریت فعال شد.\n\n" + HELP_TEXT_ADMIN
+        return "رمز نادرست است."
 
-    if cmd == "counter":
+    # دستورات مدیریتی: برای غیرادمین اصلاً پاسخ جداگانه داده نمی‌شود
+    if cmd in ADMIN_ONLY_CMDS and not is_admin(user_id):
+        return HELP_TEXT
+
+    if cmd == "counter":  # فقط ادمین
         base = cfg.HF_SPACE_URL or "(آدرس Space در HF_SPACE_URL تنظیم نشده)"
         up = int(time.time() - PROCESS_START)
         return (
@@ -424,53 +448,73 @@ def start_bot_aiogram():
     """راه‌اندازی ربات با aiogram و long-polling در نخ فعلی (داخل نخ پس‌زمینه اجرا شود)."""
     from aiogram import Bot, Dispatcher
     from aiogram.filters import Command
-    from aiogram.types import FSInputFile, Message
-    from aiogram.enums import ParseMode
+    from aiogram.types import BotCommand, BotCommandScopeChat, FSInputFile, Message
 
     bot = Bot(token=cfg.BOT_TOKEN)
     dp = Dispatcher()
 
     @dp.message(Command("start", "help"))
     async def cmd_help(m: Message):
-        await m.answer(HELP_TEXT)
+        out = await handle_command(m.text, m.from_user.id)
+        await m.answer(out)
 
-    @dp.message(Command("admin", "counter", "status", "creativity", "variant",
-                         "target", "addtoken", "addtokens", "tokens", "deltoken"))
+    @dp.message(Command(*[c for c, _ in ADMIN_COMMANDS if c not in ("start", "help")]))
     async def cmd_general(m: Message):
         reply_text = None
         if m.reply_to_message and m.reply_to_message.text:
             reply_text = m.reply_to_message.text
+        cmd = (m.text or "").split()[0].lstrip("/").lower().split("@")[0]
         out = await handle_command(m.text, m.from_user.id, reply_text)
         await m.answer(out)
+        # منوی کامل دستورات فقط در چت خودِ ادمین نمایش داده شود
+        if cmd == "admin" and is_admin(m.from_user.id):
+            try:
+                await bot.set_my_commands(
+                    [BotCommand(command=c, description=d) for c, d in ADMIN_COMMANDS],
+                    scope=BotCommandScopeChat(chat_id=m.chat.id),
+                )
+            except Exception as e:
+                print(f"[bot] set_my_commands ادمین ناموفق: {type(e).__name__}", flush=True)
 
     @dp.message(lambda m: bool(m.text) and not m.text.startswith("/"))
     async def cmd_plain_text(m: Message):
-        # متن معمولی فقط وقتی معنی دارد که ربات منتظر توکن‌ها باشد
-        if m.from_user.id in pending_addtokens:
+        # متن معمولی فقط وقتی معنی دارد که ادمین در حالت دریافت توکن باشد
+        if m.from_user.id in pending_addtokens and is_admin(m.from_user.id):
             out = await handle_command(m.text, m.from_user.id)
             await m.answer(out)
 
-    @dp.message(lambda m: (m.document and m.document.mime_type and m.document.mime_type.startswith("image"))
-                or m.photo)
+    @dp.message(lambda m: bool(m.photo) and not m.document)
+    async def cmd_photo(m: Message):
+        await m.answer("لطفاً عکس را به‌صورت **فایل** (File) بفرستید تا کیفیتش کم نشود.")
+
+    @dp.message(lambda m: bool(m.document) and bool(m.document.mime_type)
+                and m.document.mime_type.startswith("image"))
     async def cmd_image(m: Message):
-        # دانلود فایل (Document اولویت دارد تا فشرده نشود)
-        doc = m.document or m.photo[-1]
         import tempfile, os
-        suffix = ".png" if (m.document and m.document.mime_type == "image/png") else ".img"
+        admin = is_admin(m.from_user.id)
+        doc = m.document
+        suffix = ".png" if doc.mime_type == "image/png" else ".img"
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
         tmp_path = tmp.name
         tmp.close()
         await bot.download(doc.file_id, destination=tmp_path)
 
-        status = await m.answer("📥 تصویر دریافت شد. در صف قرار گرفت…")
+        status = await m.answer("⏳ در حال پردازش تصویر شما…")
+        # کاربر عادی فقط پیام کلی می‌بیند؛ ادمین جزئیات را هم می‌بیند
+        progress_cb = (lambda t: _aiogram_progress(status, t)) if admin else (lambda t: asyncio.sleep(0))
         async with JOB_SEM:
             try:
-                jpg = await process_image(
-                    m.from_user.id, tmp_path,
-                    progress=lambda t: _aiogram_progress(status, t),
-                )
+                jpg = await process_image(m.from_user.id, tmp_path, progress=progress_cb)
+            except NoQuotaError as e:
+                msg = ("ظرفیت امروز ربات تمام شده است. لطفاً بعداً دوباره امتحان کنید."
+                       if not admin else f"سهمیه کافی نیست: {str(e)[:200]}")
+                await status.edit_text(msg)
+                return
             except Exception as e:
-                await status.edit_text(f"❌ خطا در پردازش: {str(e)[:300]}")
+                print(f"[bot] خطای پردازش: {type(e).__name__}: {str(e)[:300]}", flush=True)
+                msg = ("پردازش انجام نشد. لطفاً دوباره تلاش کنید."
+                       if not admin else f"خطا در پردازش: {str(e)[:300]}")
+                await status.edit_text(msg)
                 return
             finally:
                 try:
@@ -478,8 +522,9 @@ def start_bot_aiogram():
                 except Exception:
                     pass
         await bot.send_document(
-            m.chat.id, FSInputFile(jpg),
-            caption=f"✅ آپ‌اسکیل انجام شد: {os.path.basename(jpg)}",
+            m.chat.id,
+            FSInputFile(jpg, filename="upscaled_8k.jpg"),
+            caption="✅ تصویر شما آماده است.",
         )
         try:
             os.remove(jpg)
@@ -490,6 +535,8 @@ def start_bot_aiogram():
         # این تابع داخل نخ پس‌زمینه اجرا می‌شود؛ مدیریت سیگنال فقط در نخ اصلی مجاز است
         me = await bot.get_me()
         print(f"[bot] ربات تلگرام متصل شد: @{me.username}", flush=True)
+        # منوی پیش‌فرض برای همه‌ی کاربران (فقط دو دستور ساده)
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in USER_COMMANDS])
         await dp.start_polling(bot, handle_signals=False)
 
     try:
@@ -497,7 +544,6 @@ def start_bot_aiogram():
     except Exception as e:
         print(f"[bot] خطا در اتصال یا polling: {type(e).__name__}: {e}", flush=True)
         raise
-
 
 # ——————————————————— راه‌اندازی MTProto (Telethon، اختیاری) ———————————————————
 def start_bot_telethon():
