@@ -216,27 +216,26 @@ def _resize_file(path: str, size: tuple) -> str:
 
 
 # ——————————————————— هسته دستورات ———————————————————
-HELP_TEXT = """\
-سلام! 👋
+HELP_TEXT = (
+    "\u200fسلام! 👋\n"
+    "\u200fعکس خود را بفرستید تا کیفیتش تا ۸K ارتقا پیدا کند.\n"
+    "\u200fخروجی به‌صورت فایل JPG برای شما ارسال می‌شود."
+)
 
-برای ارتقای کیفیت تصویر تا ۸K، عکس خود را به‌صورت **فایل** بفرستید.
-خروجی به‌صورت فایل JPG برای شما ارسال می‌شود.
-
-📎 ← File  (نه Photo؛ در حالت Photo تلگرام کیفیت را کم می‌کند)
-"""
-
-HELP_TEXT_ADMIN = HELP_TEXT + """
-— بخش مدیریت —
-/tokens — لیست توکن‌ها و سهمیه
-/addtoken <توکن> — افزودن یک توکن
-/addtokens — افزودن چند توکن (هر خط یکی)
-/deltoken <شماره> — حذف توکن
-/status — وضعیت سرویس
-/counter — ثانیه‌شمار سرویس
-/creativity <0-8>
-/variant <نام>
-/target <8192|4096|2048>
-"""
+HELP_TEXT_ADMIN = HELP_TEXT + "\n\n" + "\n".join(
+    "\u200f" + line for line in [
+        "بخش مدیریت:",
+        "/tokens  لیست توکن‌ها و سهمیه",
+        "/addtoken <توکن>  افزودن یک توکن",
+        "/addtokens  افزودن چند توکن (هر خط یکی)",
+        "/deltoken <شماره>  حذف توکن",
+        "/status  وضعیت سرویس",
+        "/counter  ثانیه‌شمار سرویس",
+        "/creativity <0-8>  میزان خلاقیت",
+        "/variant <نام>  حالت مدل",
+        "/target <8192|4096|2048>  هدف",
+    ]
+)
 
 USER_COMMANDS = [("start", "شروع"), ("help", "راهنما")]
 ADMIN_COMMANDS = USER_COMMANDS + [
@@ -483,23 +482,24 @@ def start_bot_aiogram():
             out = await handle_command(m.text, m.from_user.id)
             await m.answer(out)
 
-    @dp.message(lambda m: bool(m.photo) and not m.document)
-    async def cmd_photo(m: Message):
-        await m.answer("لطفاً عکس را به‌صورت **فایل** (File) بفرستید تا کیفیتش کم نشود.")
-
-    @dp.message(lambda m: bool(m.document) and bool(m.document.mime_type)
-                and m.document.mime_type.startswith("image"))
+    @dp.message(lambda m: bool(m.photo) or (bool(m.document) and bool(m.document.mime_type)
+                and m.document.mime_type.startswith("image")))
     async def cmd_image(m: Message):
         import tempfile, os
         admin = is_admin(m.from_user.id)
-        doc = m.document
-        suffix = ".png" if doc.mime_type == "image/png" else ".img"
+        if m.document:
+            file_id = m.document.file_id
+            suffix = ".png" if m.document.mime_type == "image/png" else ".img"
+        else:
+            # بزرگ‌ترین نسخه‌ی عکس که تلگرام نگه می‌دارد
+            file_id = m.photo[-1].file_id
+            suffix = ".jpg"
         tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
         tmp_path = tmp.name
         tmp.close()
-        await bot.download(doc.file_id, destination=tmp_path)
+        await bot.download(file_id, destination=tmp_path)
 
-        status = await m.answer("⏳ در حال پردازش تصویر شما…")
+        status = await m.answer("\u200fدر حال پردازش تصویر شما…")
         # کاربر عادی فقط پیام کلی می‌بیند؛ ادمین جزئیات را هم می‌بیند
         progress_cb = (lambda t: _aiogram_progress(status, t)) if admin else (lambda t: asyncio.sleep(0))
         async with JOB_SEM:
@@ -524,7 +524,7 @@ def start_bot_aiogram():
         await bot.send_document(
             m.chat.id,
             FSInputFile(jpg, filename="upscaled_8k.jpg"),
-            caption="✅ تصویر شما آماده است.",
+            caption="\u200fتصویر شما آماده است ✅",
         )
         try:
             os.remove(jpg)
